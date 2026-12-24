@@ -1,4 +1,4 @@
-# RadianceTP4-Lab (Unofficial 4x R9700 TP4 Lab)
+# RadianceTP4-Lab (Unofficial 4x R9700 TP4 Lab) THIS IS A FORK OF A FORK AND UNLESS YOU HAVE OPTANE DATACENTER DRIVES MANY SPEED ENHANCEMENTS WILL NOT APPLY TO YOU
 
 > **Personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) — **not** an official Radiance repository.
 >
