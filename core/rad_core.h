@@ -1508,9 +1508,9 @@ struct Config {
     int     draft_probe_backoff = 0;
     /* Beside a chain draft head, a sequence whose prompt lookup matches at least
      * draft_hybrid_match tokens back verifies the lookup's proposal instead of the head's (the
-     * scheduler's hybrid_). Off by default: lookup overrides disable issue-ahead and skip coupled
-     * verification at temp > 0. */
-    bool    draft_hybrid = false;
+     * scheduler's hybrid_). On by default for eligible heads. Lookup overrides disable issue-ahead
+     * and skip coupled verification at temp > 0. */
+    bool    draft_hybrid = true;
     int     draft_hybrid_match = 8;
     /* --dspark-walk: DeepSeek-V4.1's DSpark drafter walks its Markov tables over the whole
      * vocabulary (RadBuildCtx::dspark_walk). Off by default: the walk re-ranks the head's top

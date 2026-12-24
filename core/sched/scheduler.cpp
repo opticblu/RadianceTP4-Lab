@@ -511,9 +511,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      "verify width across steps changes floating-point rounding even at "
                      "temperature 0); use --draft-window fixed for deterministic output");
     }
-    /* Depth 0, its probes and the hybrid (draft.h; hybrid_ in scheduler.h): --draft-depth0,
-     * --draft-probe, --draft-probe-backoff, --draft-hybrid and --draft-hybrid-match, each off
-     * (the plain adaptive window) by default. */
+    /* Depth 0 and its probes are opt-in. Hybrid prompt lookup is enabled by default for
+     * eligible chain heads, subject to the draft-confidence check below. */
     draft_head_ = cfg.n_spec > 0 && (prog.drafter.kind == RAD_DRAFT_SERIAL ||
                                      prog.drafter.kind == RAD_DRAFT_BLOCK) &&
                   prog.drafter.depth > 0 && !tree_;
@@ -2915,8 +2914,14 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
 
     /* Pre-reclaim the KV loan once at admission for a lone multi-chunk prefill so later chunks do
      * not repeatedly drain the in-flight pipeline via mover.reclaim(). */
-    if (running_.empty() && r.n_computed + want < target && kv_->can_ever_fit(target))
-        (void)kv_->prereclaim(r.id, target);
+    if (running_.empty() && waiting_.size() == 1 && plan_.e.empty() && took_.empty() &&
+        r.n_computed + want < target && kv_->can_ever_fit(target)) {
+        /* Best effort: prereclaim reserves nothing, so ensure_from() on each later chunk stays
+         * authoritative and reports an allocator failure through the normal path. */
+        if (const int prc = kv_->prereclaim(r.id, target); prc < 0 && prc != RAD_E_FULL)
+            RAD_WARN("request %llu: KV loan pre-reclaim failed (%d); later chunks reclaim as "
+                     "they go", (unsigned long long)r.id, prc);
+    }
 
     /* Counted once per admission, here, where it is known to have happened. */
     if (s.hit_owed) {
@@ -4148,7 +4153,10 @@ const RadBatch* Scheduler::step(int* status) {
 bool Scheduler::prefill_active_locked() const {
     for (int32_t slot : running_) {
         const SchedReq& s = *reqs_[(size_t)slot];
-        if (s.req && s.req->n_computed < (int64_t)s.req->prompt.size()) return true;
+        /* As step() decides a prefill row: the prompt, or a recomputation after preemption. */
+        if (s.req && (s.req->n_computed < (int64_t)s.req->prompt.size() ||
+                      s.req->n_computed + 1 < s.seq_len()))
+            return true;
     }
     return false;
 }
