@@ -38,7 +38,6 @@
 #include <arch/rad_block_vit.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -86,15 +85,22 @@ struct Cfg {
     }
 };
 
-/* ------------------------------------------------------------------ compact prefill */
+/* ------------------------------------------------------------------ CED prefill */
+enum class CedMode { Stock, Lab, Replay };
+struct CedConfig {
+    CedMode mode = CedMode::Stock;
+    bool trace = false;
+};
+static const char* ced_name(CedMode mode) {
+    return mode == CedMode::Stock ? "stock" : mode == CedMode::Lab ? "lab" : "replay";
+}
+static constexpr int64_t kCedBlock = 16;   /* kv_store's window block size */
+
 /* The rows [r0, r0 + rn) of a prefill chunk that the layers above the cut must run. rn == n_tok is
  * the whole chunk (the stock pass) and rn == 0 the whole-chunk skip (ced_skip_after_layer). */
 struct CedWindow {
     int64_t r0 = 0, rn = 0;
 };
-static bool ced_compact_enabled();
-static int64_t ced_compact_margin(const Cfg& c, int after);
-static CedWindow ced_compact_range(const Cfg& c, const RadBatch* batch);
 
 static std::string key(const char* k) { return std::string("deepseek41.") + k; }
 /* DeepSeek's release states the same values in its config.json (text_config's keys, which the
@@ -476,9 +482,19 @@ enum { kTrimShRouter = 1, kTrimRouteTable = 2, kTrimOnes = 4 };
 static int step_trims = kTrimShRouter | kTrimRouteTable | kTrimOnes;
 
 struct Model {
+    explicit Model(CedConfig config) : ced(config) {}
     Names nm{};
     Geom g{};
     Cfg c{};
+    const CedConfig ced;
+    int ced_cut = -1;
+    int64_t ced_min = 0;
+    rad_op ced_h_in = 0, ced_p_in = 0, ced_h_out = 0, ced_cn_a = 0;
+    rad_buf ced_bounds = 0;
+    int32_t* ced_bounds_h = nullptr;
+    ~Model() {
+        if (ced_bounds_h) rad_dev_free(ced_bounds_h, RAD_MEM_HOST_PINNED);
+    }
     std::vector<Layer> layers;
     int64_t work = 0, cmax = 0;
     /* --calib-layers, hi exclusive. Both 0: the tap is off. */
@@ -581,7 +597,7 @@ struct Model {
     /* Tested speed defaults (RADIANCE_DS41_* unset = on); an explicit value still wins, and
      * RADIANCE_DS41_AR_PCN4=0 / RADIANCE_DS41_DEDUP_Q=0 / RADIANCE_DS41_QKV_MULTI=0 /
      * RADIANCE_DS41_FUSE_CONN=0 / RADIANCE_DS41_ENGRAM_GATHER_AHEAD=0 /
-     * RADIANCE_DS41_SPLIT_INDEX=0 / RADIANCE_DS41_CED_COMPACT=0 turn each off. */
+     * RADIANCE_DS41_SPLIT_INDEX=0 turn each off. */
     bool ar_pcn4 = true;
     bool dedup_q = true;
     bool qkv_multi = true;
@@ -1799,6 +1815,12 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.sout = bf("shared_out", { T, D });
     mw.sgate = bf("shared_one", { T, 1 });
     m.final_hidden = db(nm.f("final_hidden"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
+    if (m.ced_min) {
+        m.ced_h_in = cast_op(b, T, HN, "bf16", "bf16", m.h0, m.h0);
+        m.ced_p_in = cast_op(b, T, c.hc, "f32", "f32", m.pre_f, m.pre_f);
+        m.ced_h_out = cast_op(b, T, D, "bf16", "bf16", m.final_hidden, m.final_hidden);
+        if (!m.ced_h_in || !m.ced_p_in || !m.ced_h_out) return RAD_E_INVAL;
+    }
     m.logit_input = bf("logit_input", { g.max_logit_rows, D });
     m.logits = db(nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     return rad_declare_logits(b, m.logits);
@@ -2092,6 +2114,10 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         }
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
+        /* Only re-entry needs to redo a fused predecessor's collapse. Keep this out of
+         * L.cn_a (and conn_hq) so decode and full prefill retain their usual schedule. */
+        else if (m.ced_min && l == m.ced_cut)
+            m.ced_cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
         /* pcn_a collapses the streams before the previous layer's fold projects them; a steered
          * step collapses them again after it. */
         if (L.pcn_a && m.cv_on && HcProject::layer_active(m.cvec, l - 1) &&
@@ -3442,11 +3468,29 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 }
 
 /* ------------------------------------------------------------------ declare */
-/* The CED prefill skip's two switches, read here so declare() can say which way they point and the
- * step can honour them. See the comment over ced_skip_after_layer for what the skip is. */
-static bool ced_skip_enabled() {
-    const char* s = std::getenv("RADIANCE_DS41_CED_SKIP");
-    return !(s && s[0] == '0' && s[1] == '\0');
+static int ced_config(CedConfig& cfg) {
+    for (const char* name : { "RADIANCE_DS41_CED_SKIP", "RADIANCE_DS41_CED_COMPACT",
+                              "RADIANCE_DS41_CED_REPLAY" }) {
+        if (const char* v = std::getenv(name); v && *v) {
+            fprintf(stderr, "deepseek41: unset legacy %s (even 0 conflicts) and use "
+                            "RADIANCE_DS41_CED_MODE=stock|lab|replay\n", name);
+            return RAD_E_INVAL;
+        }
+    }
+    const char* s = std::getenv("RADIANCE_DS41_CED_MODE");
+    if (!s || !std::strcmp(s, "stock")) cfg.mode = CedMode::Stock;
+    else if (!std::strcmp(s, "lab")) cfg.mode = CedMode::Lab;
+    else if (!std::strcmp(s, "replay")) cfg.mode = CedMode::Replay;
+    else {
+        fprintf(stderr, "deepseek41: invalid RADIANCE_DS41_CED_MODE='%s', expected stock|lab|replay\n", s);
+        return RAD_E_INVAL;
+    }
+    const auto enabled = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && !std::strcmp(v, "1");
+    };
+    cfg.trace = enabled("RADIANCE_DS41_TRACE") || enabled("RADIANCE_ENGRAM_STATS");
+    return RAD_OK;
 }
 
 /* The layer the skip cuts after: the last layer that writes a global compressed/index KV, or -1
@@ -3473,10 +3517,16 @@ static int ced_skip_layer(const Cfg& c) {
  * (n_layer - after) windows covers it with a spare window for the quantum the tail snapshot snaps to.
  * `after` is the last layer the chunks below a snapshot run, which is the KV source layer. */
 static int64_t ced_skip_margin(const Cfg& c, int after) {
-    bool replay = false;
-    if (const char* s = std::getenv("RADIANCE_DS41_CED_REPLAY"))
-        if (!std::strcmp(s, "1")) replay = true;
-    return replay ? c.window : (c.n_layer - after) * c.window;
+    return (c.n_layer - after) * c.window;
+}
+
+static bool ced_replay_shape(const Cfg& c, int cut) {
+    if (cut <= 0 || 2LL * cut != c.n_layer || (int64_t)c.ratio.size() < c.n_layer) return false;
+    for (int64_t l = cut; l < c.n_layer; ++l)
+        if (c.ratio[(size_t)l] > 1) return false;
+    for (int64_t l : c.ple)
+        if (l >= cut) return false;
+    return true;
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -3496,8 +3546,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * probe_model. */
     const Model* real = ctx->shape_probe ? models[ctx->rank].get() : nullptr;
     if (ctx->shape_probe && !real) return RAD_E_STATE;
+    CedConfig ced;
+    if (real) ced = real->ced;
+    else if (ced_config(ced) != RAD_OK) return RAD_E_INVAL;
     auto& slot = ctx->shape_probe ? probe_model : models[ctx->rank];
-    slot = std::make_unique<Model>();
+    slot = std::make_unique<Model>(ced);
     auto& m = *slot;
     if (ctx->kv_dtype == RAD_F8E4M3) {
         m.lat_kvf = RAD_KVF_E4M3_E4M3_16;
@@ -3564,6 +3617,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     DS_TRY(dsp_config(b, m, meta, ctx));
     const auto& c = m.c;
     auto& g = m.g;
+    m.ced_cut = ced_skip_layer(c);
+    if (m.ced.mode == CedMode::Replay && ced_replay_shape(c, m.ced_cut)) {
+        const int64_t spec = std::max<int64_t>(0, g.max_spec);
+        m.ced_min = std::max(c.window + spec, (c.n_layer - m.ced_cut) * c.window + spec);
+    }
     int64_t rmin = 0;
     for (int l = 0; l < c.n_layer; ++l)
         if (c.ratio[(size_t)l] > 0 && (rmin == 0 || c.ratio[(size_t)l] < rmin)) rmin = c.ratio[(size_t)l];
@@ -3862,6 +3920,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * DSpark draft layer. */
     DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd,
                          (int)c.n_layer + (m.dsp.on ? m.dsp.n_stage : 0)));
+    /* Raw bounds have no op-graph lifetime. Declare last to preserve Engram's ahead_buf ids. */
+    if (m.ced_min && !(m.ced_bounds = decl_b(b, nm.f("ced_bounds"), RAD_I32, { 3 }, RAD_BUF_PERSIST)))
+        return RAD_E_INVAL;
     rad_note(b, "DeepSeek-V4.1: %lld layers, hc %lld, window %lld, %zu kv sources, %zu index "
                 "sources, %lld experts top-%lld, Engram at %zu layers",
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),
@@ -3871,13 +3932,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const bool chain_on = chain && !std::strcmp(chain, "1");
         rad_note(b, "DS41 speed settings: chain %s, step_trim %d, ar_pcn4 %s, dedup_q %s, "
                     "qkv_multi %s, couple_qtemp %g, dspark_cand %d, fuse_conn %s, fuse_qb %s, "
-                    "gather_ahead %s, split_index %s, ced_compact %s",
+                    "gather_ahead %s, split_index %s, ced_mode %s",
                  chain_on ? "on" : "off (RADIANCE_DS41_CHAIN=1 turns it on)", m.trim,
                  m.ar_pcn4 ? "on" : "off",
                  m.dedup_q ? "on" : "off", m.qkv_multi ? "on" : "off", m.couple_qtemp, m.dsp_cand,
                  m.fuse_conn ? "on" : "off", m.fuse_qb ? "on" : "off",
                  m.gather_ahead ? "on" : "off",
-                 m.split_index ? "on" : "off", ced_compact_enabled() ? "on" : "off");
+                 m.split_index ? "on" : "off", ced_name(m.ced.mode));
     }
     if (m.lat_kvf == RAD_KVF_E4M3_E4M3_16 && !m.packed_window)
         rad_note(b, "KV cache fp8: the compressed latent (E4M3, an E4M3 scale a 16) and the index keys "
@@ -3886,103 +3947,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1 && m.ne_rank * g.world != c.n_expert)
         rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld of %lld a layer, from %lld",
                  g.rank, (long long)m.ne_rank, (long long)c.n_expert, (long long)m.ne_base);
-    /* The CED prefill skip's state at startup, in the log and on the graph's notes: on unless the
-     * deployment set RADIANCE_DS41_CED_SKIP=0, and -- where the shapes rule it out -- why it can
-     * never engage, since that is the difference between the README's prefill and a third of it. */
-    {
-        const bool on = ced_skip_enabled();
-        const int after = ced_skip_layer(c);
-        const int64_t margin = after >= 0 ? ced_skip_margin(c, after) : 0;
-        /* RadBatch::n_ahead holds core/sched/batch.cpp's k_ahead_chunks steps of the following
-         * prompt, so this is the most lookahead any chunk of this deployment can see. */
-        const int64_t ahead = 2 * ctx->max_tok;
-        const bool starved = on && after >= 0 && ahead < margin;
-        rad_note(b, "CED prefill skip %s: a prompt chunk runs layers 0..%d and stops, when at least "
-                    "%lld tokens of the prompt follow it%s",
-                 on ? "on" : "off (RADIANCE_DS41_CED_SKIP=0)", after, (long long)margin,
-                 starved ? ": never at this --max-num-batched-tokens (its lookahead is below that)" : "");
-        if (!ctx->shape_probe && ctx->rank == 0) {
-            if (after < 0)
-                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is off: this model has no "
-                                "layer whose KV covers a prompt chunk's tail\n");
-            else if (!on)
-                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is off "
-                                "(RADIANCE_DS41_CED_SKIP=0): cold prefill runs every layer, about half "
-                                "the speed of the default\n");
-            else if (starved)
-                fprintf(stderr,
-                        "radiance: deepseek41: the CED prefill skip cannot engage at "
-                        "--max-num-batched-tokens %lld: a prompt chunk needs %lld tokens of prompt "
-                        "after it, and the lookahead is at most %lld; set --max-num-batched-tokens to "
-                        "%lld or more\n",
-                        (long long)ctx->max_tok, (long long)margin, (long long)ahead,
-                        (long long)((margin + 1) / 2));
-            else
-                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is on: a prompt chunk runs "
-                                "layers 0..%d and stops when at least %lld tokens of prompt follow it "
-                                "(RADIANCE_DS41_CED_SKIP=0 turns it off); a chunk that writes a "
-                                "checkpoint runs every layer, and so do the chunks in the %lld tokens "
-                                "below one\n",
-                        after, (long long)margin, (long long)margin);
-        }
-    }
-    {
-        const bool on = ced_compact_enabled();
-        const int after = ced_skip_layer(c);
-        const int64_t margin = after >= 0 ? ced_compact_margin(c, after) : 0;
-        if (on && after >= 0)
-            rad_note(b, "compact prefill on (RADIANCE_DS41_CED_COMPACT): in a prefill chunk that is not "
-                        "skipped, layers %d..%lld run on the last %lld rows only, or on none when no "
-                        "reader reaches into the chunk",
-                     after + 1, (long long)c.n_layer - 1, (long long)margin);
-        else if (on)
-            rad_note(b, "compact prefill on (RADIANCE_DS41_CED_COMPACT), but this model has no layer "
-                        "whose KV covers a prompt chunk's tail: every layer runs on every row");
-        if (!ctx->shape_probe && ctx->rank == 0 && on && after >= 0)
-            fprintf(stderr, "radiance: deepseek41: compact prefill is on: layers %d..%lld run on a "
-                            "prefill chunk's last %lld rows only, bit-exact against the full run\n",
-                    after + 1, (long long)c.n_layer - 1, (long long)margin);
-    }
     return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ step */
-/* Layer-20 CED (Causal Encoder-Decoder) non-final prefill early exit.
- * In DeepSeek-V4.1, every global compressed KV cache and index-K cache is written at or below
- * max(kv_src) (layer 20); layers above it write only the 128-token sliding window and DSpark taps.
- * On a single-sequence non-final prefill chunk with no logits and no checkpoint snapshot, exiting
- * right after max(kv_src)'s KV/index-K write skips ~49% of layers (L20 attn+MoE and L21..39).
- *   - On unless RADIANCE_DS41_CED_SKIP=0 (the A/B escape hatch: a deployment that sets it to 0 gets
- *     the stock prompt path back on the same image).
- *   - RADIANCE_DS41_CED_REPLAY=0 (default): requires n_ahead >=
- *     (n_layer - max_kv_src) * window (2560 tokens on 40-layer DS4.1: nineteen windows of 128 for the
- *     chain behind a window row plus one spare window), 100% bit-exact (0.0000 KLD).
- *   - RADIANCE_DS41_CED_REPLAY=1: requires n_ahead >= window (128 tokens), matching DeepSeek-V4.1
- *     §3.2.2 Decoder SWA Bounded Replay.
- * A chunk is also skipped only when at least `margin` tokens of the prompt follow it, so the prompt's
- * last `margin` tokens -- including the tail snapshot the next turn resumes from -- always run
- * through all n_layer layers; and only when `RadBatch::ckpt_next` says no snapshot of this sequence
- * lies within `margin` tokens past the chunk's end, so the chunk that writes a snapshot -- wherever
- * the scheduler puts it, on the interval grid or not, in a resumed turn or after a chunk another
- * sequence shortened -- carries the whole window chain its snapshot needs. A chunk that writes a
- * checkpoint itself runs every layer as well. The lookahead n_ahead is bounded by
- * core/sched/batch.cpp's k_ahead_chunks (2) x max-num-batched-tokens, so a deployment below
- * max-num-batched-tokens 1280 can never engage the skip; declare() says so at startup. */
+/* Lab may stop after the last global KV/index write only when the remaining prompt
+ * rebuilds the entire window chain before any logits or snapshot need it. */
 static int ced_skip_after_layer(const Cfg& c, const RadBatch* batch) {
-    if (!ced_skip_enabled()) return -1;
     if (!batch || batch->phase != RAD_PHASE_PREFILL || batch->n_seq != 1 || batch->n_tok <= 16 ||
-        batch->n_out != 0)
+        batch->n_out != 0 || batch->n_checkpoints != 0 || batch->ckpt_cut > 0)
         return -1;
-    /* A chunk that writes a checkpoint runs every layer: the snapshot carries the window pages
-     * behind it, which only a chunk of this run writes. */
-    if (batch->n_checkpoints != 0 || batch->ckpt_cut > 0) {
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true))
-            fprintf(stderr, "radiance: deepseek41: the CED skip is not taken on a chunk that writes a "
-                            "checkpoint; --checkpoint-interval above the chunk width lets the chunks "
-                            "between two checkpoints skip\n");
-        return -1;
-    }
     const int max_src = ced_skip_layer(c);
     if (max_src < 0) return -1;
     const int64_t margin = ced_skip_margin(c, max_src);
@@ -3993,33 +3967,11 @@ static int ced_skip_after_layer(const Cfg& c, const RadBatch* batch) {
      * leaves a hole `(L - max_src) * window` deep, one layer deeper per layer. RadBatch::ckpt_next
      * is the distance to the nearest position at which this sequence could write one; 0 means the
      * core cannot say, and anything under the margin means the chunk runs every layer. */
-    if (batch->ckpt_next >= 0 && batch->ckpt_next < margin) {
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true))
-            fprintf(stderr, "radiance: deepseek41: the CED skip stands down while a checkpoint is %lld "
-                            "tokens away: a snapshot needs the %lld tokens behind it computed by "
-                            "chunks that ran every layer (--checkpoint-interval wider than the "
-                            "chunk, and a multiple of it, keeps most chunks skipping)\n",
-                    (long long)batch->ckpt_next, (long long)margin);
-        return -1;
-    }
-    static std::atomic<bool> said{false};
-    if (!said.exchange(true))
-        fprintf(stderr, "radiance: deepseek41: the CED skip engaged: %lld-token prompt chunks run "
-                        "layers 0..%d only, with at least %lld tokens of prompt behind them\n",
-                (long long)batch->n_tok, max_src, (long long)batch->n_ahead);
+    if (batch->ckpt_next >= 0 && batch->ckpt_next < margin) return -1;
     return max_src;
 }
 
-/* ------------------------------------------------------------------ compact prefill */
-/* RADIANCE_DS41_CED_COMPACT: layers above the KV-source cut run on a non-skipped prefill chunk's
- * trailing rows [r0, T) only (the rows reachable by logits, window KV, snapshots, or drafter taps).
- * On by default after two-run card BAAB confirmation; RADIANCE_DS41_CED_COMPACT=0 turns it off. */
-static bool ced_compact_enabled() {
-    const char* s = std::getenv("RADIANCE_DS41_CED_COMPACT");
-    return !(s && s[0] == '0' && s[1] == '\0');
-}
-
+/* Lab compact prefill keeps the rows reachable by logits, window KV, snapshots or taps. */
 static int64_t ced_compact_margin(const Cfg& c, int after) {
     const int64_t w = c.window;
     const int64_t chain = c.n_layer - after - 1;
@@ -4038,7 +3990,7 @@ static int64_t ced_compact_margin(const Cfg& c, int after) {
 
 static CedWindow ced_compact_range(const Cfg& c, const RadBatch* batch) {
     const int64_t T = batch ? batch->n_tok : 0;
-    if (!ced_compact_enabled() || !batch || T <= 0) return CedWindow{0, T};
+    if (!batch || T <= 0) return CedWindow{0, T};
     const int after = ced_skip_layer(c);
     const CedWindow whole{0, T};
     if (after < 0 || c.window <= 0) return whole;
@@ -4068,6 +4020,84 @@ static CedWindow ced_compact_range(const Cfg& c, const RadBatch* batch) {
     if (r0 <= 0) return whole;
     if (r0 >= T) return CedWindow{0, 0};
     return CedWindow{r0, T - r0};
+}
+
+enum class CedPath { Full, Skip, Compact, Replay };
+struct CedPlan {
+    CedPath path;
+    CedWindow rows;
+    int64_t wskip = 0;
+    const char* fallback = "none";
+};
+
+/* Select once per trunk chunk, before any collective. A replay refusal always runs full. */
+static CedPlan ced_plan(const Model& m, const RadBatch& b, const RadKVGroupBatch* wb) {
+    const int64_t T = b.n_tok;
+    const auto full = [&](const char* why) { return CedPlan{CedPath::Full, {0, T}, 0, why}; };
+    if (m.ced.mode == CedMode::Stock) return full("none");
+    if (b.phase != RAD_PHASE_PREFILL || b.draft_pass || b.n_seq_decode || b.n_tok_decode ||
+        b.n_spec || b.spec_parent) return full("mixed_or_decode");
+    if (b.n_seq != 1) return full("multi_seq");
+    if (b.ckpt_cut || b.ckpt_cu || b.n_checkpoints > 1) return full("ckpt_cut");
+    if (b.n_out > 1) return full("outputs");
+    /* The scheduler supplies rope_pos and the auxiliary plane count even on
+     * text-only steps. Test the payload of this batch, including audio. */
+    if (b.enc || b.enc_n_patch || b.enc_n_seg || b.enc_pixels || b.gen || b.agen_b || b.n_mm_rows ||
+        b.mm_rows || b.mm_embd || b.mm_cu || b.n_bidi || b.vl_mask || b.rope_mixed)
+        return full("multimodal");
+    for (const void* plane : b.mm_aux)
+        if (plane) return full("multimodal");
+    if (m.cvec || m.cv_on || b.control_vector || b.lora_slot) return full("steering");
+    if (m.calib_hi > m.calib_lo) return full("calibration");
+    if (m.ced_cut < 0) return full("shape");
+    if (m.ced.mode == CedMode::Lab) {
+        if (ced_skip_after_layer(m.c, &b) >= 0) return {CedPath::Skip, {0, 0}};
+        const auto rows = ced_compact_range(m.c, &b);
+        if (rows.rn > 0 && rows.rn < T) return {CedPath::Compact, rows};
+        return full("lab_margin");
+    }
+
+    if (!m.ced_min) return full("shape");
+    if (m.aw != m.g.world || m.zero) return full("attention_world");
+    if (T <= 1024 || T <= m.ced_min) return full("short");
+    if (m.layers[(size_t)m.ced_cut].pcn_a && !m.ced_cn_a) return full("collapse");
+    const int64_t r0 = (T - m.ced_min) / kCedBlock * kCedBlock, tail = T - r0;
+    if (r0 < tail) return full("overlap");
+    /* The drafter reads its packed suffix from row zero, even when its context positions
+     * start late in the original batch. All its tap columns must cover that same suffix. */
+    if (m.dsp.on) {
+        const int64_t keep = m.c.window + std::max<int64_t>(32, 2 * m.g.max_spec);
+        if (tail < keep) return full("tap_history");
+        for (int64_t tap : m.dsp.taps)
+            if (tap > m.ced_cut && tail < (tap - m.ced_cut) * (m.c.window - 1) + keep)
+                return full("tap_history");
+    }
+    if (!wb || !wb->slot_mapping || !wb->block_table || !wb->seqused || !wb->seqused_h ||
+        m.win_bs != kCedBlock || wb->block_size != kCedBlock) return full("window");
+    /* seqused counts from the first retained block, which can precede this chunk. */
+    const int64_t used = wb->seqused_h[0];
+    if (used < T || (used - tail) % kCedBlock) return full("window_alignment");
+    const int64_t wskip = (used - tail) / kCedBlock;
+    if (wskip + (tail + kCedBlock - 1) / kCedBlock > wb->block_table_pitch)
+        return full("window_pitch");
+    return {CedPath::Replay, {r0, tail}, wskip};
+}
+
+/* Alignment leaves exactly 16 possible tail lengths. Never overwrite a queued copy's source. */
+static const int32_t* ced_bounds(RadCtx* x, Model& m, int64_t tail) {
+    if (!m.ced_bounds_h) {
+        m.ced_bounds_h = (int32_t*)rad_dev_alloc(3 * kCedBlock * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (!m.ced_bounds_h) return nullptr;
+        for (int i = 0; i < kCedBlock; ++i) {
+            int32_t* h = m.ced_bounds_h + 3 * i;
+            h[0] = 0;
+            h[1] = h[2] = (int32_t)(m.ced_min + i);
+        }
+    }
+    const int32_t* h = m.ced_bounds_h + 3 * (tail - m.ced_min);
+    auto* d = (int32_t*)rad_buf_ptr(x, m.ced_bounds);
+    if (!d || rad_memcpy_async(d, h, 3 * sizeof(int32_t), rad_stream(x)) != RAD_OK) return nullptr;
+    return d;
 }
 
 /* The drafter's context pass (draft_pass < 0): the trunk step's rows, in order. */
@@ -4467,7 +4497,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const int64_t T = batch->n_tok, S = batch->n_seq, D = c.n_embd;
     const int64_t HD = g.n_head * c.head_dim, hd = c.head_dim;
     const RadOperand pos_all = praw(batch->positions, RAD_I32, T);
-    const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
+    RadOperand cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
     const auto* wb = kv_batch(batch, m.win);
     /* Some row takes the control vector: the steered ops are issued, and the rows whose switch is
      * 0 come through them unchanged. Otherwise the step is the one without a vector. */
@@ -4477,10 +4507,38 @@ static void step(RadCtx* x, const RadBatch* batch) {
         rad_step_fail(x, "deepseek41: the window group has no block table");
         return;
     }
-    const RadOperand wbt = praw2(wb->block_table, RAD_I32, S, wb->block_table_pitch);
+    RadOperand wbt = praw2(wb->block_table, RAD_I32, S, wb->block_table_pitch);
     /* The window group's table is rebased at the sequence's first held block; its seqused counts
      * from there, and attn_sparse_sink recovers the base from it (docs/OPS.md). */
-    const RadOperand wused = praw(wb->seqused, RAD_I32, S);
+    RadOperand wused = praw(wb->seqused, RAD_I32, S);
+    CedPlan plan = ced_plan(m, *batch, wb);
+    if (plan.path == CedPath::Replay) {
+        /* Only the last row is guaranteed to have the full history. Linear
+         * snapshots already have ckpt_cut. A window-only model can snapshot
+         * inside the chunk without a cut (BatchBuilder), so check that row too. */
+        const auto check_last = [&](const int32_t* ids, const char* why) {
+            int32_t row = -1;
+            if (ids && (rad_memcpy_async(&row, ids, sizeof(row), rad_stream(x)) != RAD_OK ||
+                        rad_stream_sync(rad_stream(x)) != RAD_OK)) return false;
+            if (row != T - 1) plan = {CedPath::Full, {0, T}, 0, why};
+            return true;
+        };
+        if ((batch->n_out && !check_last(batch->out_ids, "output_row")) ||
+            (batch->n_checkpoints && !m.tok && m.tail.empty() &&
+             !check_last(batch->checkpoint_tok, "window_checkpoint"))) {
+            rad_step_fail(x, "deepseek41: could not read the CED output or checkpoint row");
+            return;
+        }
+    }
+    const bool replay = plan.path == CedPath::Replay;
+    const bool trace = m.ced.trace && g.rank == 0 &&
+                       (batch->phase == RAD_PHASE_PREFILL || batch->phase == RAD_PHASE_MIXED);
+    int64_t split_idx_runs = 0;
+    const int32_t* bounds = replay ? ced_bounds(x, m, plan.rows.rn) : nullptr;
+    if (replay && !bounds) {
+        rad_step_fail(x, "deepseek41: could not stage the CED window bounds");
+        return;
+    }
 
     RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
     m.mrows.step(x, batch, m.xcol, T);
@@ -4560,7 +4618,6 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
     }
 
-    const int ced_skip_after = ced_skip_after_layer(c, batch);
     int64_t tap_r0 = 0, tap_rn = T;
     if (m.dsp.on && !m.zero) {
         /* Under a CED skip too: the context pass's batch carries no n_ahead, so its recording key
@@ -4577,10 +4634,11 @@ static void step(RadCtx* x, const RadBatch* batch) {
 
     /* Set where the previous layer's tail issued a connection's had_quant form (conn_hq). */
     bool conn_fed = false;
-    const CedWindow cwin = ced_compact_range(c, batch);
-    const int64_t cw0 = cwin.r0;
-    const bool cpart = cwin.rn > 0 && cwin.rn < T;
-    const int32_t* const cpositions = batch->positions + (intptr_t)cw0;
+    /* Lab slices activations in place. Replay stages them at zero. Both keep positions,
+     * slots, selection and candidate masks at their original batch rows. */
+    const CedWindow cwin = plan.rows;
+    const int64_t cw0 = replay ? 0 : cwin.r0;
+    const bool cpart = plan.path == CedPath::Compact || replay;
     const auto bpitch = [&](rad_buf h) {
         const int64_t p = m.rp_at(h);
         if (p <= 0)
@@ -4593,16 +4651,28 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const auto cw = [&](bool p, rad_buf h, int64_t first, int64_t width) {
         return p ? bcol_at(h, cw0, bpitch(h), first, width, cwin.rn) : bcol(h, first, width, T);
     };
-    const int ccut = ced_skip_layer(c);
-    for (auto& L : m.layers) {
+    const int ccut = m.ced_cut;
+    /* Replay visits the cut twice in the same loop: full KV/index duty, then band queries. */
+    for (int64_t i = 0; i < c.n_layer + replay; ++i) {
+        const bool band = replay && i > ccut;
+        auto& L = m.layers[(size_t)(i - band)];
         const int l = L.l;
         const int64_t r = L.r;
-        const bool part = cpart && l > ccut;
+        const bool kv_only = replay && !band && l == ccut;
+        const bool reenter = band && l == ccut;
+        const bool part = band || (cpart && l > ccut);
         const int64_t N = part ? cwin.rn : T;
-        const int32_t* const lpos = part ? cpositions : batch->positions;
+        const int64_t row0 = part ? cwin.r0 : 0;
+        if (reenter) {
+            RAD_ISSUE_N(x, m.ced_h_in, N, brow_slice(m.h0, row0, N, c.hc * D), brows(m.h0, N));
+            RAD_ISSUE_N(x, m.ced_p_in, N, brow_slice(m.pre_f, row0, N, c.hc), brows(m.pre_f, N));
+            cu = praw(bounds, RAD_I32, 2);
+            wused = praw(bounds + 2, RAD_I32, 1);
+            wbt = praw2(wb->block_table + plan.wskip, RAD_I32, 1, wb->block_table_pitch - plan.wskip);
+        }
+        const int32_t* const lpos = batch->positions + row0;
         const RadOperand pos = praw(lpos, RAD_I32, N);
-        const RadOperand slot = part ? praw(wb->slot_mapping + cw0, RAD_I32, N)
-                                     : praw(wb->slot_mapping, RAD_I32, T);
+        const RadOperand slot = praw(wb->slot_mapping + row0, RAD_I32, N);
         bool fed_q = conn_fed;
         conn_fed = false;
         /* The short selection only where the full path keeps every reachable position: the live
@@ -4650,11 +4720,12 @@ static void step(RadCtx* x, const RadBatch* batch) {
                             bcol(ekv_in, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T));
             RAD_ISSUE_N(x, L.e_back, T, brows(m.h1, T), brows(m.h0, T));
         }
-        if (L.tap) {
+        if (L.tap && !kv_only) {
+            const int64_t src = tap_r0 - (band ? row0 : 0);
             if (tap_r0 == 0 && tap_rn == T)
                 RAD_ISSUE_N(x, L.tap, T, brows(m.h0, T), bcol(m.dsp.src, L.tap_col * D, D, T));
             else
-                RAD_ISSUE_N(x, L.tap, tap_rn, brow_slice(m.h0, tap_r0, tap_rn, c.hc * D),
+                RAD_ISSUE_N(x, L.tap, tap_rn, brow_slice(m.h0, src, tap_rn, c.hc * D),
                             bcol(m.dsp.src, L.tap_col * D, D, tap_rn));
         }
         /* Issue order of the connections' mixes (Ctx::haz_mark: a recorded pass leaves a dispatch
@@ -4677,8 +4748,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.cn_aq, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                             RAD_W(L.attn_norm), brows(m.qm_q8_d, N), brows(m.qm_s8_d, N), rw(part, m.xn));
                 fed_q = true;
-            } else if (L.cn_a) {
-                RAD_ISSUE_N(x, L.cn_a, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
+            } else if (const rad_op cn = reenter && m.ced_cn_a ? m.ced_cn_a : L.cn_a) {
+                RAD_ISSUE_N(x, cn, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol),
                             RAD_W(L.attn_norm), rw(part, m.xn));
                 fed_q = false;
             }
@@ -4687,7 +4758,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= ar_pcn_cap(m)))
                 RAD_ISSUE_N(x, L.col_a, N, rw(part, m.h0), rw(part, m.pre_f), rw(part, m.xcol));
         };
-        const bool ced_stop = ced_skip_after >= 0 && l == ced_skip_after;
+        const bool ced_stop = plan.path == CedPath::Skip && l == ccut;
         /* Split whole existing score runs only. Every rank makes the same
          * decision, including ranks with no attention. Keep the original
          * run height, row_part, and absolute position and candidate offsets. */
@@ -4700,7 +4771,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         const int64_t split_rows = split ? N / (passes * m.aw) : 0;
         const auto gather = [&](int64_t start) {
             RAD_ISSUE_N(x, L.i_join, split_rows * c.itopk, brows(m.sel_part, split_rows),
-                        brow_slice(m.sel, (part ? cw0 : 0) + start, split_rows * g.world, c.itopk));
+                        brow_slice(m.sel, row0 + start, split_rows * g.world, c.itopk));
         };
         col_a();
         if (!late && !ced_stop) mix_a();
@@ -4729,7 +4800,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RadOperand page = RAD_NONE, bpos = pos;
             const auto* cb = L.src ? kv_batch(batch, m.comp[r]) : nullptr;
             const auto* tb = ctail ? kv_batch(batch, m.tail[r]) : nullptr;
-            if (L.src) {
+            if (L.src && !reenter) {
                 const auto* ib = kv_batch(batch, m.index[r]);
                 if (!cb || !ib || !cb->block_table || !ib->block_table) {
                     rad_step_fail(x, "deepseek41: a compressed group has no block table");
@@ -4764,7 +4835,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                   (!L.i_score || i_short || !m.qops.count(L.i_q) ||
                                    same_q(L.q_b, L.wq_b, L.iq_w));
             const auto q_a = [&] {
-                const bool rq = L.src && !ctail && same_q(L.c_gemm, L.comp_w, L.wq_a);
+                const bool rq = !reenter && L.src && !ctail && same_q(L.c_gemm, L.comp_w, L.wq_a);
                 lin_issue(x, m, L.q_a, N, rw(part, m.xn), L.wq_a, rw(part, m.qr), rq);
             };
             const auto q_an = [&] {
@@ -4778,7 +4849,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 }
             };
             const auto q_b = [&] {
-                const bool rq = use_qb_f || (L.i_score && !i_short && same_q(L.i_q, L.iq_w, L.wq_b));
+                const bool rq = use_qb_f || (!reenter && L.i_score && !i_short && same_q(L.i_q, L.iq_w, L.wq_b));
                 lin_issue(x, m, L.q_b, N, rw(part, m.qrn), L.wq_b, rw(part, m.q), rq);
             };
             const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, N, rw(part, m.q), brows(cs, g.max_ctx), pos); };
@@ -4915,7 +4986,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (i_short) {
                     RAD_ISSUE_N(x, L.i_short, N, kv_cache(m.index[r], src),
                                 praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
-                                brow_slice(m.sel, part ? cw0 : 0, N, c.itopk));
+                                brow_slice(m.sel, row0, N, c.itopk));
                     return;
                 }
                 const int64_t live = std::min<int64_t>(
@@ -4928,7 +4999,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 const int64_t R = (N + runs - 1) / runs;
                 const auto score = [&](int64_t p, rad_buf out, int64_t base) {
                     const int64_t r0 = p * R, rows = std::min(R, N - r0);
-                    const int64_t abs_r0 = (part ? cw0 : 0) + r0;
+                    const int64_t abs_r0 = row0 + r0;
                     const RadOperand prow = praw(lpos + r0, RAD_I32, rows);
                     RAD_ISSUE_N(x, L.i_runs[(size_t)p], R, rw(part, m.iq), rw(part, m.iw),
                                 kv_cache(m.index[r], src),
@@ -4945,6 +5016,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                     for (int64_t p = 0; p * R < N; ++p) score(p, m.sel, 0);
                     return;
                 }
+                if (trace) split_idx_runs += runs;
                 for (int64_t i = 0; i < passes; ++i) {
                     const int64_t start = i * split_rows * m.aw, base = start + g.rank * split_rows;
                     for (int64_t p = base / R; p < (base + split_rows) / R; ++p)
@@ -4968,60 +5040,68 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 l_q(); k_q(); l_st(); k_st();
                 break;
             }
-            /* The fused window-key op (kv_f) is one workgroup that outlasts q_an several times
-             * over. Beside q_an it would hold up q_b, which is ordered behind q_an and so waits for
-             * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
-             * that GEMV instead. The unfused key norm stays beside q_an, which it does not outlast. */
-            if (use_qkv_m) {
-                if (L.src && !L.qkv_multi_has_c) c_gemm();
-                const RadOperand aq = brows(m.qm_q8_d, N);
-                const RadOperand as = brows(m.qm_s8_d, N);
-                if (!fed_q) RAD_ISSUE_N(x, L.qkv_multi_q, N, rw(part, m.xn), aq, as);
-                RAD_ISSUE_N(x, L.qkv_multi, N, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                            RAD_W(L.wq_a), RAD_W(m.wsc.at(L.wq_a)), RAD_W(L.wkv), RAD_W(m.wsc.at(L.wkv)),
-                            L.qkv_multi_has_c ? RAD_W(L.comp_w) : RAD_NONE,
-                            L.qkv_multi_has_c ? RAD_W(m.wsc.at(L.comp_w)) : RAD_NONE,
-                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                            rw(part, m.qr), rw(part, m.kv),
-                            L.qkv_multi_has_c ? rw(part, m.pooled) : RAD_NONE,
-                            RAD_NONE, RAD_NONE);
+            if (reenter) {
+                /* The first visit already stored every key and scored the original rows.
+                 * Rebuild only Q, without reusing the compressor/indexer's quantised input. */
+                q_a(); q_an(); q_b(); q_rope();
             } else {
-                c_gemm();
-                q_a(); kv_g();
+                /* The fused window-key op (kv_f) is one workgroup that outlasts q_an several times
+                 * over. Beside q_an it would hold up q_b, which is ordered behind q_an and so waits for
+                 * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
+                 * that GEMV instead. The unfused key norm stays beside q_an, which it does not outlast. */
+                if (use_qkv_m) {
+                    if (L.src && !L.qkv_multi_has_c) c_gemm();
+                    const RadOperand aq = brows(m.qm_q8_d, N);
+                    const RadOperand as = brows(m.qm_s8_d, N);
+                    if (!fed_q) RAD_ISSUE_N(x, L.qkv_multi_q, N, rw(part, m.xn), aq, as);
+                    RAD_ISSUE_N(x, L.qkv_multi, N, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                                RAD_W(L.wq_a), RAD_W(m.wsc.at(L.wq_a)), RAD_W(L.wkv), RAD_W(m.wsc.at(L.wkv)),
+                                L.qkv_multi_has_c ? RAD_W(L.comp_w) : RAD_NONE,
+                                L.qkv_multi_has_c ? RAD_W(m.wsc.at(L.comp_w)) : RAD_NONE,
+                                RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                                rw(part, m.qr), rw(part, m.kv),
+                                L.qkv_multi_has_c ? rw(part, m.pooled) : RAD_NONE,
+                                RAD_NONE, RAD_NONE);
+                } else {
+                    c_gemm();
+                    q_a(); kv_g();
+                }
+                i_w(); c_work();
+                if (!(use_qb_m && L.qb_multi_f)) q_an();
+                if (!L.kv_f) kv_n();
+                if (use_qb_m) {
+                    c_pool();
+                    const RadOperand aq = brows(m.qm_q8_ql, N);
+                    const RadOperand as = brows(m.qm_s8_ql, N);
+                    if (L.qb_multi_f)
+                        RAD_ISSUE_N(x, L.qb_multi_f, N, rw(part, m.qr), RAD_NONE, RAD_W(L.q_norm),
+                                    aq, as, rw(part, m.qrn));
+                    else
+                        RAD_ISSUE_N(x, L.qb_multi_q, N, rw(part, m.qrn), aq, as);
+                    RAD_ISSUE_N(x, L.qb_multi, N, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                                RAD_W(L.iq_w), RAD_W(m.wsc.at(L.iq_w)), RAD_W(L.wq_b), RAD_W(m.wsc.at(L.wq_b)),
+                                RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                                rw(part, m.iq), rw(part, m.q), RAD_NONE, RAD_NONE, RAD_NONE);
+                } else {
+                    i_q(); c_pool();
+                    if (!kv_only) q_b();
+                }
+                if (L.kv_f) kv_n();
+                kv_rope();
+                if (!L.src) i_rope();   /* at a source it reads the angles c_tab rewrites */
+                c_tail(); c_norm();
+                if (!kv_only) q_rope();
+                kv_q();
+                if (!L.src) i_qq();
+                k_gemm(); c_tab();
+                kv_st();
+                k_norm();
+                if (L.src) i_rope();
+                l_rope(); k_rope();
+                if (L.src) i_qq();
+                l_q(); k_q(); l_st(); k_st(); i_score();
+                if (kv_only) continue;
             }
-            i_w(); c_work();
-            if (!(use_qb_m && L.qb_multi_f)) q_an();
-            if (!L.kv_f) kv_n();
-            if (use_qb_m) {
-                c_pool();
-                const RadOperand aq = brows(m.qm_q8_ql, N);
-                const RadOperand as = brows(m.qm_s8_ql, N);
-                if (L.qb_multi_f)
-                    RAD_ISSUE_N(x, L.qb_multi_f, N, rw(part, m.qr), RAD_NONE, RAD_W(L.q_norm),
-                                aq, as, rw(part, m.qrn));
-                else
-                    RAD_ISSUE_N(x, L.qb_multi_q, N, rw(part, m.qrn), aq, as);
-                RAD_ISSUE_N(x, L.qb_multi, N, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                            RAD_W(L.iq_w), RAD_W(m.wsc.at(L.iq_w)), RAD_W(L.wq_b), RAD_W(m.wsc.at(L.wq_b)),
-                            RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                            rw(part, m.iq), rw(part, m.q), RAD_NONE, RAD_NONE, RAD_NONE);
-            } else {
-                i_q(); c_pool();
-                q_b();
-            }
-            if (L.kv_f) kv_n();
-            kv_rope();
-            if (!L.src) i_rope();   /* at a source it reads the angles c_tab rewrites */
-            c_tail(); c_norm();
-            q_rope(); kv_q();
-            if (!L.src) i_qq();
-            k_gemm(); c_tab();
-            kv_st();
-            k_norm();
-            if (L.src) i_rope();
-            l_rope(); k_rope();
-            if (L.src) i_qq();
-            l_q(); k_q(); l_st(); k_st(); i_score();
 
             if (r > 0) {
                 const int src = c.src_of[(size_t)l];
@@ -5029,7 +5109,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 RAD_ISSUE_N(x, L.attn, N, rw(part, m.q), kv_cache(m.win, l), wbt, wused,
                             kv_cache(m.comp[r], src),
                             praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
-                            part ? brow_slice(m.sel, cw0, N, c.itopk) : brows(m.sel, N),
+                            brow_slice(m.sel, row0, N, c.itopk),
                             pos, cu, RAD_W(L.sinks), rw(part, m.o));
             } else {
                 RAD_ISSUE_N(x, L.attn, N, rw(part, m.q), kv_cache(m.win, l), wbt, wused, RAD_NONE,
@@ -5263,7 +5343,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
         MoeQ::Beside bs;
         bs.fn = mix_f_beside;
         bs.arg = &mb;
-        if (!part)
+        if (band) {
+            L.moe.vl_mask_ = nullptr;
+            L.moe.step_rows(x, N, &bs);
+        } else if (!part)
             L.moe.step(x, batch, bs);
         else {
             L.moe.vl_mask_ = batch->vl_mask;
@@ -5274,7 +5357,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
-        const bool hand_ar = L.moe.ar_out && T <= L.moe.ar_out_rows;
+        const bool hand_ar = L.moe.ar_out && (band ? N : T) <= L.moe.ar_out_rows;
         if (L.pf_a && hand_ar)
             prefetch_beside(x, L.pf_a, L.pf_a_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
         /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically. */
@@ -5324,7 +5407,16 @@ static void step(RadCtx* x, const RadBatch* batch) {
             }
         }
     }
-    if (ced_skip_after >= 0) return;
+    if (trace) {
+        const char* path = replay ? "replay" : plan.path == CedPath::Skip ? "skip" :
+                           cpart ? "compact" : "full";
+        fprintf(stderr, "deepseek41: ced_trace mode=%s path=%s fallback=%s T=%lld R0=%lld rn=%lld "
+                        "wskip=%lld n_ahead=%lld ckpt_next=%lld n_ckpt=%d ckpt_cut=%d split_idx_runs=%lld\n",
+                ced_name(m.ced.mode), path, plan.fallback, (long long)T, (long long)cwin.r0,
+                (long long)cwin.rn, (long long)plan.wskip, (long long)batch->n_ahead,
+                (long long)batch->ckpt_next, batch->n_checkpoints, batch->ckpt_cut, (long long)split_idx_runs);
+    }
+    if (plan.path == CedPath::Skip) return;
     const int64_t N_t = cpart ? cwin.rn : T;
     if (m.pcn_fin && !fin_redo) {
     } else if (m.cn_fin) {
@@ -5335,6 +5427,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.fnorm, N_t, rw(cpart, m.xcol), RAD_W(m.final_gain),
                     rw(cpart, m.final_hidden));
     }
+    if (replay)
+        RAD_ISSUE_N(x, m.ced_h_out, N_t, brows(m.final_hidden, N_t),
+                    brow_slice(m.final_hidden, cwin.r0, N_t, D));
     if (batch->n_out > 0) {
         RAD_ISSUE_N(x, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.logit_input, batch->n_out));

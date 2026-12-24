@@ -11,7 +11,19 @@
 
 /* ==================================================================== the plugin under test */
 
-/* The step and the chat format are not exercised here. */
+/* The recording fake logs uploads. Model the output and checkpoint row readbacks too. */
+namespace deepseek41 {
+static int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream stream) {
+    const auto* ctx = static_cast<const RadCtx*>(stream);
+    if (ctx && ctx->batch && src && bytes == sizeof(int32_t) &&
+        (src == ctx->batch->out_ids || src == ctx->batch->checkpoint_tok)) {
+        std::memcpy(dst, src, sizeof(int32_t));
+        return RAD_OK;
+    }
+    return ::rad_memcpy_async(dst, src, bytes, stream);
+}
+}
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "../arch/deepseek41/deepseek41.cpp"
@@ -1210,8 +1222,7 @@ TEST(ds41_step_trim_defaults_to_all_bits_and_each_changes_only_its_own_ops) {
  * wins when set, and each of the six defaults has an explicit off value. */
 namespace {
 
-/* Saves and clears the seven speed variables so each case starts with none set, and restores them
- * after. */
+/* Isolate the speed and CED settings, restoring the environment after each case. */
 struct SpeedEnv {
     struct Saved {
         const char* name;
@@ -1225,7 +1236,9 @@ struct SpeedEnv {
                                "RADIANCE_DS41_QKV_MULTI", "RADIANCE_DS41_COUPLE_QTEMP",
                                "RADIANCE_DS41_DSPARK_CAND", "RADIANCE_DS41_FUSE_CONN",
                                "RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "RADIANCE_DS41_SPLIT_INDEX",
-                               "RADIANCE_DS41_CED_COMPACT" }) {
+                               "RADIANCE_DS41_CED_MODE", "RADIANCE_DS41_CED_SKIP",
+                               "RADIANCE_DS41_CED_COMPACT", "RADIANCE_DS41_CED_REPLAY",
+                               "RADIANCE_DS41_TRACE", "RADIANCE_ENGRAM_STATS" }) {
             const char* v = std::getenv(n);
             saved.push_back({ n, v ? v : "", v != nullptr });
             unsetenv(n);
@@ -1243,7 +1256,7 @@ struct SpeedEnv {
 struct SpeedDecl {
     int rc = RAD_OK;
     bool ar_pcn4 = false, dedup_q = false, qkv_multi = false, fuse_conn = false, gather_ahead = false;
-    bool split_index = false, ced_compact = false;
+    bool split_index = false;
     int trim = -1, dsp_cand = -1, dsp_dcand = -1;
     double couple_qtemp = 0.0, op_qtemp = 0.0;
     bool has_couple = false;
@@ -1272,7 +1285,6 @@ SpeedDecl declare_speed(int rank, int world) {
     r.fuse_conn = m.fuse_conn;
     r.gather_ahead = m.gather_ahead;
     r.split_index = m.split_index;
-    r.ced_compact = deepseek41::ced_compact_enabled();
     r.trim = m.trim;
     r.dsp_cand = m.dsp_cand;
     r.dsp_dcand = (int)m.dsp.cand;
@@ -1314,7 +1326,6 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(r.fuse_conn);
             CHECK(r.gather_ahead);
             CHECK(r.split_index);
-            CHECK(r.ced_compact);
             CHECK_EQ(r.trim, 7);
             CHECK_EQ(r.dsp_cand, 32);
             CHECK_EQ(r.dsp_dcand, 32);
@@ -1332,7 +1343,7 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(note_has(r, "fuse_conn on"));
             CHECK(note_has(r, "gather_ahead on"));
             CHECK(note_has(r, "split_index on"));
-            CHECK(note_has(r, "ced_compact on"));
+            CHECK(note_has(r, "ced_mode stock"));
         }
         {
             SpeedEnv env;
@@ -1348,7 +1359,7 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             env.set("RADIANCE_DS41_FUSE_CONN", "1");
             env.set("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
             env.set("RADIANCE_DS41_SPLIT_INDEX", "1");
-            env.set("RADIANCE_DS41_CED_COMPACT", "1");
+            env.set("RADIANCE_DS41_CED_MODE", "stock");
             const SpeedDecl r = declare_speed(0, world);
             REQUIRE_EQ(r.rc, RAD_OK);
             CHECK_EQ(r.graph, base.graph);
@@ -1358,7 +1369,6 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK_EQ(r.fuse_conn, base.fuse_conn);
             CHECK_EQ(r.gather_ahead, base.gather_ahead);
             CHECK_EQ(r.split_index, base.split_index);
-            CHECK_EQ(r.ced_compact, base.ced_compact);
             CHECK_EQ(r.trim, base.trim);
             CHECK_EQ(r.dsp_cand, base.dsp_cand);
             CHECK_EQ(r.dsp_dcand, base.dsp_dcand);
@@ -1402,7 +1412,6 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
         { "RADIANCE_DS41_FUSE_CONN", "0", "fuse_conn off" },
         { "RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "0", "gather_ahead off" },
         { "RADIANCE_DS41_SPLIT_INDEX", "0", "split_index off" },
-        { "RADIANCE_DS41_CED_COMPACT", "0", "ced_compact off" },
     };
     {
         SpeedEnv env;
@@ -1425,7 +1434,6 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             CHECK_EQ(r.fuse_conn, !is("RADIANCE_DS41_FUSE_CONN"));
             CHECK_EQ(r.gather_ahead, !is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD"));
             CHECK_EQ(r.split_index, !is("RADIANCE_DS41_SPLIT_INDEX"));
-            CHECK_EQ(r.ced_compact, !is("RADIANCE_DS41_CED_COMPACT"));
             CHECK_EQ(r.trim, is("RADIANCE_DS41_STEP_TRIM") ? 0 : 7);
             CHECK_EQ(r.dsp_cand, is("RADIANCE_DS41_DSPARK_CAND") ? 16 : 32);
             CHECK_EQ(r.dsp_dcand, r.dsp_cand);
@@ -1439,8 +1447,7 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
              * step launches (DEDUP_Q, ENGRAM_GATHER_AHEAD, AR_PCN4 below four ranks, FUSE_CONN on
              * bf16 weights). */
             if (is("RADIANCE_DS41_DEDUP_Q") || is("RADIANCE_DS41_FUSE_CONN") ||
-                is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD") || is("RADIANCE_DS41_SPLIT_INDEX") ||
-                is("RADIANCE_DS41_CED_COMPACT"))
+                is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD") || is("RADIANCE_DS41_SPLIT_INDEX"))
                 CHECK_EQ(r.graph, base.graph);
             else if (is("RADIANCE_DS41_AR_PCN4") && world != 4) CHECK_EQ(r.graph, base.graph);
             else CHECK(r.graph != base.graph);
@@ -2006,11 +2013,41 @@ RadBatch prefill_chunk(int64_t n_tok, int64_t n_ahead) {
 }
 }  // namespace
 
-/* RADIANCE_DS41_CED_SKIP is open by default -- unset, or anything but "0", skips -- and closed only
- * for the exact value "0"; RADIANCE_DS41_CED_REPLAY stays the narrow window (128) margin. A chunk is
- * skipped only with the full (n_layer - max_kv_src - 1) * window lookahead behind it, no output row,
- * one sequence, more than 16 tokens, and no checkpoint written. */
-TEST(ds41_ced_skip_is_on_by_default_and_gated_by_lookahead_and_checkpoints) {
+TEST(ds41_ced_selector_is_per_declare_and_rejects_conflicts) {
+    SpeedEnv env;
+    const char* mode = "RADIANCE_DS41_CED_MODE";
+    for (const char* value : { "stock", "lab", "replay" }) {
+        env.set(mode, value);
+        const auto r = declare_speed(0, 1);
+        REQUIRE_EQ(r.rc, RAD_OK);
+        CHECK(note_has(r, std::string("ced_mode ") + value));
+    }
+    const auto refuses = [&](const char* name, const char* value) {
+        env.set(name, value);
+        int rc = RAD_OK;
+        const auto err = stderr_of([&] { rc = declare_speed(0, 1).rc; });
+        CHECK_EQ(rc, RAD_E_INVAL);
+        CHECK(err.find(name) != std::string::npos);
+        CHECK(err.find("stock|lab|replay") != std::string::npos);
+    };
+    for (const char* bad : { "", "REPLAY", "lab ", "unknown" }) refuses(mode, bad);
+    unsetenv(mode);
+    for (const char* legacy : { "RADIANCE_DS41_CED_SKIP", "RADIANCE_DS41_CED_COMPACT",
+                                "RADIANCE_DS41_CED_REPLAY" }) {
+        for (const char* v : { "0", "1", "off" }) refuses(legacy, v);
+        env.set(legacy, "");
+    }
+    const auto r = declare_speed(0, 1);
+    REQUIRE_EQ(r.rc, RAD_OK);
+    CHECK(note_has(r, "ced_mode stock"));
+    env.set(mode, "replay");
+    refuses("RADIANCE_DS41_CED_REPLAY", "1");
+}
+
+TEST(ds41_ced_lab_skip_is_gated_by_lookahead_and_checkpoints) {
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_CED_MODE", "lab");
+    env.set("RADIANCE_DS41_TRACE", "1");
     Ds41Meta dm(2, false, false, 4);
     RadBuilder b;
     b.kv_block = 2;
@@ -2025,23 +2062,20 @@ TEST(ds41_ced_skip_is_on_by_default_and_gated_by_lookahead_and_checkpoints) {
     CHECK_EQ(deepseek41::ced_skip_layer(m->c), 1);
     CHECK_EQ(deepseek41::ced_skip_margin(m->c, 1), 384);
 
-    unsetenv("RADIANCE_DS41_CED_SKIP");
-    unsetenv("RADIANCE_DS41_CED_REPLAY");
     RadBatch chunk = prefill_chunk(32, 384);
-    CHECK(deepseek41::ced_skip_enabled());
-    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &chunk), 1);   /* unset: on */
-
-    setenv("RADIANCE_DS41_CED_SKIP", "1", 1);
-    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &chunk), 1);
-
-    setenv("RADIANCE_DS41_CED_SKIP", "0", 1);
-    CHECK(!deepseek41::ced_skip_enabled());
-    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &chunk), -1);  /* "0": off */
-
-    setenv("RADIANCE_DS41_CED_SKIP", "off", 1);                     /* only "0" turns it off */
-    CHECK(deepseek41::ced_skip_enabled());
-
-    unsetenv("RADIANCE_DS41_CED_SKIP");
+    env.set("RADIANCE_DS41_CED_MODE", "stock");  /* a live Model keeps its selection */
+    CHECK(deepseek41::ced_plan(*m, chunk, nullptr).path == deepseek41::CedPath::Skip);
+    auto k = kit(b, {}, { 32 });
+    k->b.n_out = 0;
+    k->b.n_ahead = 384;
+    k->b.ckpt_next = -1;
+    const auto trace = stderr_of([&] {
+        const auto steps = run_passes(b, deepseek41::step, { k.get() });
+        CHECK(steps_ok(steps));
+        for (const auto& i : steps[0]->issues)
+            CHECK(i.op != m->layers[1].attn && i.op != m->layers[2].mix_f);
+    });
+    CHECK(trace.find("deepseek41: ced_trace mode=lab path=skip fallback=none") == 0);
     /* One token under the margin, and the chunk stays a full pass. */
     RadBatch short_ahead = prefill_chunk(32, 383);
     CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &short_ahead), -1);
@@ -2079,12 +2113,7 @@ TEST(ds41_ced_skip_is_on_by_default_and_gated_by_lookahead_and_checkpoints) {
     clear_ckpt.ckpt_next = 384;
     CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &clear_ckpt), 1);
 
-    /* RADIANCE_DS41_CED_REPLAY=1 keeps the released model's narrow margin: one window. */
-    setenv("RADIANCE_DS41_CED_REPLAY", "1", 1);
-    CHECK_EQ(deepseek41::ced_skip_margin(m->c, 1), 128);
     RadBatch window_wide = prefill_chunk(32, 128);
-    CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &window_wide), 1);
-    unsetenv("RADIANCE_DS41_CED_REPLAY");
     CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &window_wide), -1);
 }
 
@@ -2379,6 +2408,7 @@ TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
 
 /* ==================================================================== compact prefill */
 TEST(ds41_ced_compact_range_and_margin_cover_every_need_position) {
+    SpeedEnv env;
     Ds41Meta dm(2, false, false, 4);
     RadBuilder b;
     b.kv_block = 2;
@@ -2392,15 +2422,9 @@ TEST(ds41_ced_compact_range_and_margin_cover_every_need_position) {
     const int64_t M = deepseek41::ced_compact_margin(m->c, 1), w = m->c.window;
     CHECK_EQ(M, (int64_t)384);
 
-    unsetenv("RADIANCE_DS41_CED_COMPACT");
-    CHECK(deepseek41::ced_compact_enabled());
     RadBatch chunk = prefill_chunk(1024, 0);
     CHECK_EQ(deepseek41::ced_compact_range(m->c, &chunk).rn, M);
-    setenv("RADIANCE_DS41_CED_COMPACT", "0", 1);
-    CHECK(!deepseek41::ced_compact_enabled());
-    CHECK_EQ(deepseek41::ced_compact_range(m->c, &chunk).rn, (int64_t)1024);
-    setenv("RADIANCE_DS41_CED_COMPACT", "1", 1);
-    CHECK(deepseek41::ced_compact_enabled());
+    CHECK(deepseek41::ced_plan(*m, chunk, nullptr).path == deepseek41::CedPath::Full);
 
     const auto win = [&](int64_t T, int64_t n_ahead, int64_t ckpt_next) {
         RadBatch x = prefill_chunk(T, n_ahead);
@@ -2414,7 +2438,6 @@ TEST(ds41_ced_compact_range_and_margin_cover_every_need_position) {
     v = win(1024, 1000, 0);
     CHECK_EQ(v.r0, 1024 - (M + w - 1));
     CHECK_EQ(v.rn, M + w - 1);
-    unsetenv("RADIANCE_DS41_CED_COMPACT");
 
     deepseek41::Cfg c40{};
     c40.n_layer = 40;
@@ -2430,6 +2453,8 @@ TEST(ds41_ced_compact_range_and_margin_cover_every_need_position) {
  *   3. upper-layer index_topk reading m.keep written by a lower candidate layer must slice m.keep
  *      at row offset cw0 + r0, never 0 + r0. */
 TEST(ds41_ced_compact_step_keeps_lower_positions_in_bounds_and_offsets_upper_keep) {
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_CED_MODE", "lab");
     Ds41Meta dm(2, false, false, 4);
     MetaKV mk(dm.meta);
     /* Layer 0 has ratio 0 (dense/window); layer 1 is the ratio-2 KV/index source (the cut) and
@@ -2451,7 +2476,6 @@ TEST(ds41_ced_compact_step_keeps_lower_positions_in_bounds_and_offsets_upper_kee
     CHECK_EQ(deepseek41::ced_skip_layer(m->c), 1);
     REQUIRE(m->keep != 0);
 
-    unsetenv("RADIANCE_DS41_CED_SKIP");
     auto k = kit(b, {}, { 1024 }, 0);
     /* Surround positions[0..T) with T guard elements on each side inside the same allocation so
      * [pos_lo - T, pos_hi + T) catches shifted pointers without colliding with adjacent Kit vectors. */
@@ -2460,26 +2484,32 @@ TEST(ds41_ced_compact_step_keeps_lower_positions_in_bounds_and_offsets_upper_kee
     k->b.positions = guarded_pos.data() + 1024;
     k->b.ckpt_next = -1;
 
-    setenv("RADIANCE_DS41_CED_COMPACT", "0", 1);
-    const auto zero = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
-    REQUIRE_EQ(zero.size(), (size_t)1);
-    REQUIRE(steps_ok(zero));
-
-    setenv("RADIANCE_DS41_CED_COMPACT", "1", 1);
-    const auto one = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
-    REQUIRE_EQ(one.size(), (size_t)1);
-    REQUIRE(steps_ok(one));
-
-    unsetenv("RADIANCE_DS41_CED_COMPACT");
-    const auto w = deepseek41::ced_compact_range(m->c, &k->b);
+    const auto plan = deepseek41::ced_plan(*m, k->b, &k->kv[m->win - 1]);
+    REQUIRE(plan.path == deepseek41::CedPath::Compact);
+    /* A loaded vision tower must not disable text-only prefill CED; per-batch flags still do. */
+    {
+        auto& lm = *deepseek41::models[0];
+        const bool old_vl = lm.vl;
+        const bool old_vis = lm.vis.on;
+        lm.vl = true;
+        lm.vis.on = true;
+        CHECK(deepseek41::ced_plan(lm, k->b, &k->kv[m->win - 1]).path ==
+              deepseek41::CedPath::Compact);
+        k->b.n_mm_rows = 1;
+        auto p_mm = deepseek41::ced_plan(lm, k->b, &k->kv[m->win - 1]);
+        CHECK(p_mm.path == deepseek41::CedPath::Full &&
+              !std::strcmp(p_mm.fallback, "multimodal"));
+        k->b.n_mm_rows = 0;
+        lm.vl = old_vl;
+        lm.vis.on = old_vis;
+    }
+    const auto w = plan.rows;
     const int64_t T = 1024, N = w.rn, cw0 = w.r0;
     CHECK_EQ(cw0, (int64_t)640);
     CHECK_EQ(N, (int64_t)384);
     const auto on = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
     REQUIRE_EQ(on.size(), (size_t)1);
     REQUIRE(steps_ok(on));
-    CHECK(issue_hash(b, zero, { k.get() }) != issue_hash(b, on, { k.get() }));
-    CHECK_EQ(issue_hash(b, one, { k.get() }), issue_hash(b, on, { k.get() }));
 
     const int32_t* pos_lo = k->b.positions;
     const int32_t* pos_hi = k->b.positions + T;
@@ -2514,6 +2544,455 @@ TEST(ds41_ced_compact_step_keeps_lower_positions_in_bounds_and_offsets_upper_kee
     CHECK(upper_pos > 0);
     CHECK(upper_keep > 0);
     CHECK_EQ(lower_keep, 0);   /* only layers 2..3 (> cand=1, above cut=1) read m.keep */
+}
+
+namespace {
+/* The fake's default table has only 16 blocks. Give each group its real
+ * capacity and the window its retained-prefix mirror and 16-row blocks. */
+std::unique_ptr<Kit> ced_prefill(const RadBuilder& b, const deepseek41::Model& m, int t, int prefix = 0) {
+    auto k = kit(b, {}, {t}, prefix);
+    k->table.resize(t + prefix);
+    for (auto& group : k->kv) {
+        group.block_table = k->table.data();
+        group.block_table_pitch = t + prefix;
+        group.seqused_h = k->used.data();
+    }
+    auto& w = k->kv[m.win - 1];
+    w.block_size = 16;
+    w.block_table_pitch = (t + prefix + 15) / 16;
+    return k;
+}
+
+int ced_issues(const RadCtx& x, rad_op op, int64_t n) {
+    return (int)std::count_if(x.issues.begin(), x.issues.end(),
+                             [&](const RecIssue& i) { return i.op == op && i.n == n; });
+}
+}  /* namespace */
+
+TEST(ds41_ced_vision_tower_uses_the_current_batch) {
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_CED_MODE", "replay");
+    env.set("RADIANCE_DS41_TRACE", "1");
+    Ds41Meta dm(1, true, false, 4, true);
+    MetaKV mk(dm.meta);
+    mk.set("deepseek41.attention.kv_source_layers", "1,2")
+      .set("deepseek41.attention.indexer.source_layers", "1,2")
+      .set("vision_config.num_attention_heads", "16")
+      .set("vision_config.intermediate_size", "2816")
+      .set("vision_config.num_hidden_layers", "2")
+      .set("vision_config.patch_size", "14")
+      .set("vision_config.downsample_ratio", "3")
+      .set("vision_config.rope_theta", "10000");
+    auto c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 2048;
+    c.max_enc_patches = 81;
+    RadBuilder b;
+    b.kv_block = 1;
+    ds41_encs(b);
+    REQUIRE_OK(deepseek41::declare(&b, mk.meta(), &c));
+    const auto& m = *deepseek41::models[0];
+    REQUIRE(m.vl && m.vis.on && m.mrows.op);
+    auto k = ced_prefill(b, m, 2048);
+    const auto& w = k->kv[m.win - 1];
+    auto& q = k->b;
+    const auto media = [&] {
+        const auto p = deepseek41::ced_plan(m, q, &w);
+        CHECK(p.path == deepseek41::CedPath::Full && !std::strcmp(p.fallback, "multimodal"));
+    };
+    for (int enc : {RAD_MM_IMAGE, RAD_MM_AUDIO, RAD_MM_VIDEO}) {
+        q.enc = enc; media(); q.enc = 0;
+    }
+    q.enc_n_patch = 9; media(); q.enc_n_patch = 0;
+    q.rope_mixed = 1; media(); q.rope_mixed = 0;
+    q.n_bidi = 1; media(); q.n_bidi = 0;
+    q.mm_cu = q.cu_seqlens; media(); q.mm_cu = nullptr;
+    q.n_mm_aux = 1;
+    q.mm_aux[0] = q.token_ids; media(); q.mm_aux[0] = nullptr;
+    q.rope_pos = q.positions;   /* allocated even on a text-only pass */
+    const RadBatch text = q;
+    std::vector<int32_t> mask(2048);
+    mask[0] = 1;
+    q.vl_mask = mask.data(); media();
+    q.n_mm_rows = 1;
+    q.mm_rows = q.positions;
+    q.mm_embd = q.token_ids;
+    const auto run = [&](bool image) {
+        const auto log = stderr_of([&] {
+            const auto steps = run_passes(b, deepseek41::step, {k.get()});
+            CHECK(steps_ok(steps));
+            CHECK_EQ(ced_issues(*steps[0], m.mrows.op, 1), image ? 1 : 0);
+            CHECK_EQ(ced_issues(*steps[0], m.layers.back().attn, image ? 2048 : 256), 1);
+            CHECK_EQ(steps[0]->copies.size(), image ? 0u : 1u);
+            CHECK(m.layers.back().moe.vl_mask_ == q.vl_mask);
+        });
+        CHECK(log.find(image ? "path=full fallback=multimodal" : "path=replay fallback=none") != std::string::npos);
+    };
+    run(true);
+    q = text;
+    REQUIRE(deepseek41::ced_plan(m, q, &w).path == deepseek41::CedPath::Replay);
+    run(false);
+    q.n_mm_rows = 1; media();
+}
+
+/* A quantised output head needs the activation quantiser and a cast back to
+ * FP32, including when the prefill cannot use the replay band. */
+TEST(ds41_ced_quantised_head_returns_fp32_logits) {
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_CED_MODE", "replay");
+    Ds41Meta dm(1, false, false, 4);
+    MetaKV mk(dm.meta);
+    mk.set("deepseek41.attention.kv_source_layers", "1,2")
+      .set("deepseek41.attention.indexer.source_layers", "1,2");
+    auto c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 2048;
+    RadBuilder b;
+    b.kv_block = 1;
+    ds41_encs(b);
+    b.encs.emplace_back("output.weight", ds41_head_iq8r());
+    REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &c), RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    REQUIRE(m.ced_cut == 2 && m.head_iq8r && m.head_qa && m.head_cast);
+    REQUIRE(!m.tok && m.tail.empty());
+    auto k = ced_prefill(b, m, 2048);
+    int32_t checkpoint = 0;
+    k->b.n_checkpoints = 1;
+    k->b.checkpoint_tok = &checkpoint;
+    for (bool replay : { false, true }) {
+        checkpoint = replay ? 2047 : 1023;
+        const auto passes = run_passes(b, deepseek41::step, { k.get() });
+        REQUIRE(steps_ok(passes));
+        const auto& ops = passes[0]->issues;
+        REQUIRE(ops.size() >= 3);
+        const auto& gemm = ops[ops.size() - 2];
+        const auto& cast = ops.back();
+        CHECK_EQ(ced_issues(*passes[0], m.layers.back().attn, replay ? 256 : 2048), 1);
+        CHECK_EQ(ops[ops.size() - 3].op, m.head_qa);
+        CHECK_EQ(gemm.op, m.head_op);
+        CHECK_EQ(cast.op, m.head_cast);
+        if (gemm.op != m.head_op || cast.op != m.head_cast) continue;
+        REQUIRE_EQ(gemm.opd.size(), 7u);
+        CHECK_EQ(gemm.opd[0].handle, m.head_q8);
+        CHECK_EQ(gemm.opd[1].handle, m.head_s8);
+        CHECK_EQ(gemm.opd[3].handle, m.wsc.at(m.head));
+        CHECK_EQ(gemm.opd[4].handle, m.head_bf);
+        REQUIRE_EQ(cast.opd.size(), 2u);
+        CHECK_EQ(cast.opd[0].handle, m.head_bf);
+        CHECK_EQ(cast.opd[1].handle, m.logits);
+    }
+}
+
+/* A 6144-row encoder pass splits into two gathers, the 2048-row
+ * decoder band into one. The cut reuses its selection in the band. */
+TEST(ds41_ced_split_index_preserves_run_ownership_and_band_offsets) {
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_CED_MODE", "replay");
+    env.set("RADIANCE_DS41_SPLIT_INDEX", "1");
+    Ds41Meta dm(1, false, false, 32);
+    MetaKV mk(dm.meta);
+    mk.m.n_expert = 16;
+    mk.set("deepseek41.expert_count", "16")
+      .set("deepseek41.attention.output_group_count", "4")
+      .set("deepseek41.attention.kv_source_layers", "1,16")
+      .set("deepseek41.attention.indexer.source_layers", "1,16,17")
+      .set("deepseek41.attention.indexer.top_k", "512")
+      .set("deepseek41.attention.indexer.candidate_source_layer", "1")
+      .set("deepseek41.attention.indexer.candidate_block_size", "64")
+      .set("deepseek41.attention.indexer.candidate_top_k_blocks", "8");
+    for (int rank = 0; rank < 4; ++rank) {
+        auto c = ds41_ctx(RAD_BF16, rank, 4);
+        c.max_tok = 6144;
+        c.max_ctx = 262144;
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        REQUIRE(m.ced_cut == 16 && m.irows == 256);
+        auto k = ced_prefill(b, m, 6144);
+        auto& w = k->kv[m.win - 1];
+        const auto plan = deepseek41::ced_plan(m, k->b, &w);
+        REQUIRE(plan.path == deepseek41::CedPath::Replay);
+        REQUIRE_EQ(plan.rows.r0, 4096);
+        const auto steps = run_passes(b, deepseek41::step, { k.get() }, rank, 4);
+        REQUIRE(steps_ok(steps));
+        CHECK(!m.layers[1].i_join);
+        CHECK_EQ(std::count_if(steps[0]->issues.begin(), steps[0]->issues.end(),
+                               [&](const RecIssue& i) { return i.op == m.layers[1].i_cand; }), 24);
+        for (int l : { 16, 17 }) {
+            const auto& L = m.layers[l];
+            REQUIRE(L.i_join && L.i_score);
+            const int start = l == 16 ? 0 : 4096, part = l == 16 ? 768 : 512;
+            const int passes = l == 16 ? 2 : 1;
+            int scores = 0, joins = 0, selected = 0;
+            for (const auto& i : steps[0]->issues) {
+                if (i.op == L.i_join) {
+                    CHECK_EQ(i.n, part * 512);
+                    CHECK_EQ(i.opd[1].offset, (start + joins * 4 * part) * 512);
+                    CHECK_EQ(scores * 256, (joins + 1) * part);
+                    ++joins;
+                }
+                const int row = selected % part, base = (joins * 4 + rank) * part;
+                if (std::find(L.i_runs.begin(), L.i_runs.end(), i.op) != L.i_runs.end()) {
+                    REQUIRE((base + row) / 256 < (int)L.i_runs.size());
+                    CHECK_EQ(i.op, L.i_runs[(base + row) / 256]);
+                    ++scores;
+                }
+                if (i.op == L.i_topk) {
+                    REQUIRE_EQ(i.opd.size(), 4u);
+                    CHECK_EQ(i.opd[1].offset, (start + base + row) * m.kwords);
+                    CHECK_EQ(i.opd[2].raw, k->b.positions + start + base + row);
+                    CHECK_EQ(i.opd.back().handle, m.sel_part);
+                    selected += (int)i.n;
+                    CHECK_EQ(i.opd.back().offset, row * 512);
+                }
+            }
+            CHECK_EQ(scores, passes * part / 256);
+            CHECK_EQ(joins, passes);
+            CHECK_EQ(selected, passes * part);
+        }
+    }
+}
+
+/* Exercise the real 40-layer cut and split-index geometry on the recording builder. */
+TEST(ds41_ced_modes_share_the_trunk_and_replay_only_the_band) {
+    SpeedEnv env;
+    Ds41Meta dm(1, false, true, 40, true, 1, 5);
+    MetaKV mk(dm.meta);
+    mk.m.n_expert = 16;
+    mk.set("deepseek41.expert_count", "16")
+      .set("deepseek41.attention.output_group_count", "4")
+      .set("deepseek41.attention.q_lora_rank", "128")
+      .set("deepseek41.attention.kv_source_layers", "1,20")
+      .set("deepseek41.attention.indexer.source_layers", "1,20,21")
+      .set("deepseek41.attention.indexer.top_k", "512")
+      .set("deepseek41.attention.indexer.candidate_source_layer", "1")
+      .set("deepseek41.attention.indexer.candidate_block_size", "64")
+      .set("deepseek41.attention.indexer.candidate_top_k_blocks", "8")
+      .set("deepseek41.ple.layers", "1,14")
+      .set("deepseek41.ple.head_vocab_sizes", "16,16,16,16,16,16,16,16")
+      .set("deepseek41.dspark.target_layers", "14,20,36");
+    constexpr int T = 6144, R0 = 3568, tail = 2576;
+    auto c = ds41_ctx(RAD_F8E4M3, 0, 4);
+    c.max_tok = T;
+    c.max_ctx = 262144;
+    c.max_spec = 5;
+    /* Compare decode within one rank and split setting (the split buffer shifts ahead_buf ids). */
+    uint64_t decode[4][2]{};
+    for (int rank = 0; rank < 4; ++rank) for (bool split : { false, true })
+    for (const char* mode : { "stock", "lab", "replay" }) {
+        c.rank = rank;
+        env.set("RADIANCE_DS41_CED_MODE", mode);
+        env.set("RADIANCE_DS41_SPLIT_INDEX", split ? "1" : "0");
+        env.set("RADIANCE_DS41_TRACE", split ? "1" : "0");
+        env.set("RADIANCE_ENGRAM_STATS", "0");
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        /* Full scoring can reuse the compressor and index quantisers. Re-entry cannot. */
+        RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+        rad_enc_copy_str(i8h.transform, "fwht128");
+        for (const char* name : { "blk.20.attn_q_a.weight", "blk.20.attn_kv.weight",
+                                  "blk.20.attn_compressor_kv.weight", "blk.20.attn_q_b.weight",
+                                  "blk.20.indexer.attn_q_b.weight" })
+            b.encs.push_back({ name, i8h });
+        REQUIRE_OK(deepseek41::declare(&b, mk.meta(), &c));
+        const auto& m = *deepseek41::models[rank];
+        const auto& cut = m.layers[20];
+        REQUIRE(m.dsp.on && cut.pcn_a);
+        auto dec = kit(b, { 1 }, {});
+        const auto ds = run_passes(b, deepseek41::step, { dec.get() }, rank, 4);
+        REQUIRE(steps_ok(ds));
+        const auto hash = issue_hash(b, ds, { dec.get() });
+        if (!std::strcmp(mode, "stock")) decode[rank][split] = hash;
+        CHECK_EQ(hash, decode[rank][split]);
+        CHECK(deepseek41::pass_key(ds[0].get(), &dec->b, nullptr) != 0);
+
+        auto k = kit(b, {}, { T });
+        k->b.ckpt_next = -1;
+        k->table.resize(T + 128);
+        for (auto& group : k->kv) {
+            group.block_table = k->table.data();
+            group.block_table_pitch = T + 128;
+            group.seqused_h = k->used.data();
+        }
+        auto& w = k->kv[m.win - 1];
+        w.block_size = 16;
+        w.block_table_pitch = (T + 128) / 16;
+        const auto plan = deepseek41::ced_plan(m, k->b, &w);
+        const bool replay = !std::strcmp(mode, "replay"), lab = !std::strcmp(mode, "lab");
+        CHECK(plan.path == (replay ? deepseek41::CedPath::Replay : lab ? deepseek41::CedPath::Compact
+                                                                    : deepseek41::CedPath::Full));
+        auto ctx = context_pass(b, *k);
+        RadCtx x{};
+        x.b = &b;
+        x.batch = &k->b;
+        x.rank = rank;
+        x.world = 4;
+        x.capture_copies = true;
+        CHECK_EQ(deepseek41::pass_key(&x, &k->b, nullptr), 0u);
+        const auto trace = stderr_of([&] { deepseek41::step(&x, &k->b); });
+        REQUIRE(x.step_fail.empty());
+        if (split && rank == 0) {
+            CHECK_EQ(std::count(trace.begin(), trace.end(), '\n'), 1);
+            CHECK(trace.find(std::string("deepseek41: ced_trace mode=") + mode + " path=" +
+                             (replay ? "replay" : lab ? "compact" : "full")) == 0);
+        } else CHECK(trace.empty());
+        const auto count = [&](rad_op op, int64_t n) {
+            return std::count_if(x.issues.begin(), x.issues.end(),
+                                 [&](const RecIssue& i) { return i.op == op && i.n == n; });
+        };
+        CHECK_EQ(count(cut.i_join, 768 * 512), split ? 2 : 0);
+        CHECK_EQ(count(cut.i_topk, 256), split ? 6 : 24);
+        CHECK_EQ(count(cut.kv_st, T), 1);
+        CHECK_EQ(count(cut.k_st, T), 1);
+        CHECK_EQ(count(cut.l_st, T), 1);
+        CHECK_EQ(count(cut.c_gemm, T), 1);
+        CHECK_EQ(count(m.layers[1].e_gate_op, T), 1);
+        CHECK_EQ(count(m.layers[14].e_gate_op, T), 1);
+        for (const auto& L : m.layers) {
+            const int64_t rows = L.l < 20 || (L.l == 20 && !replay) ? T : plan.rows.rn;
+            CHECK_EQ(count(L.attn, rows), 1);
+            CHECK_EQ(count(L.mix_f, rows), 1);
+        }
+        const auto context = run_passes(b, deepseek41::step, { ctx.get() }, rank, 4);
+        REQUIRE(steps_ok(context));
+        CHECK_LINT(b, &x, context[0].get());
+        CHECK_EQ(m.dsp.last_tap_r0, T - 160);
+        CHECK_EQ(m.dsp.last_tap_rn, 160);
+        for (const auto& i : context[0]->issues)
+            if (i.op == m.dsp.c_fc) {
+                CHECK_EQ(i.n, 160);
+                CHECK_EQ(i.opd[0].offset, 0);
+            }
+        if (!replay) continue;
+        REQUIRE_EQ(m.ced_min, 2565);
+        REQUIRE_EQ(plan.rows.r0, R0);
+        REQUIRE_EQ(plan.rows.rn, tail);
+        CHECK_EQ(plan.wskip, 223);
+        auto overlap = k->b;
+        overlap.n_tok = 5140;   /* aligned R0 = 2560, tail = 2580 */
+        CHECK(!std::strcmp(deepseek41::ced_plan(m, overlap, &w).fallback, "overlap"));
+        if (split && rank == 0)
+            CHECK(trace.find("fallback=none T=6144 R0=3568 rn=2576 wskip=223 n_ahead=0 "
+                             "ckpt_next=-1 n_ckpt=0 ckpt_cut=0 split_idx_runs=24\n") != std::string::npos);
+        CHECK_EQ(count(cut.kv_st, tail), 0);
+        CHECK_EQ(count(cut.q_b, T), 0);
+        CHECK_EQ(count(cut.q_b, tail), 1);
+        REQUIRE(m.qops.count(cut.q_a) && m.qops.count(cut.q_b));
+        CHECK_EQ(count(m.qops.at(cut.q_a).op, tail), 1);
+        CHECK_EQ(count(cut.qb_f ? cut.qb_f : m.qops.at(cut.q_b).op, tail), 1);
+        CHECK_EQ(count(m.ced_cn_a, tail), 1);
+        CHECK_EQ(count(m.ced_h_in, tail), 1);
+        CHECK_EQ(count(m.ced_p_in, tail), 1);
+        CHECK_EQ(count(m.ced_h_out, tail), 1);
+        REQUIRE_EQ(x.copy_data.size(), 1u);
+        const int32_t bounds[] = { 0, tail, tail };
+        REQUIRE_EQ(x.copy_data[0].data.size(), sizeof(bounds));
+        CHECK(!std::memcmp(x.copy_data[0].data.data(), bounds, sizeof(bounds)));
+        const auto* cu = (const int32_t*)rad_buf_ptr(&x, m.ced_bounds);
+        for (const auto& i : x.issues) {
+            if (i.op == cut.attn || i.op == m.layers[21].attn) {
+                CHECK(i.opd[2].raw == w.block_table + 223);
+                CHECK(i.opd[3].raw == cu + 2);
+                CHECK_EQ(i.opd[6].offset, R0 * m.c.itopk);
+                CHECK(i.opd[7].raw == k->b.positions + R0);
+                CHECK(i.opd[8].raw == cu);
+            }
+            if (i.op == m.layers[21].kv_st) CHECK(i.opd[2].raw == w.slot_mapping + R0);
+            if (i.op == m.layers[21].i_topk) CHECK(i.opd[1].offset >= R0 * m.kwords);
+            if (i.op == m.ced_h_out) CHECK_EQ(i.opd[1].offset, R0 * m.c.n_embd);
+            if (i.op == cut.tap || i.op == m.layers[36].tap) {
+                CHECK_EQ(i.n, 160);
+                CHECK_EQ(i.opd[0].offset, (tail - 160) * m.c.hc * m.c.n_embd);
+                CHECK(i.opd[1].offset < 3 * m.c.n_embd);
+            }
+        }
+        CHECK_EQ(count(m.layers[36].tap, 160), 1);
+    }
+}
+
+TEST(ds41_ced_replay_gates_and_resumed_window) {
+    SpeedEnv env;
+    env.set("RADIANCE_DS41_CED_MODE", "replay");
+    env.set("RADIANCE_ENGRAM_STATS", "1");
+    Ds41Meta dm(1, false, true, 4, true, 1, 5);
+    MetaKV mk(dm.meta);
+    mk.set("deepseek41.attention.kv_source_layers", "1,2")
+      .set("deepseek41.attention.indexer.source_layers", "1,2");
+    RadBuilder b;
+    b.kv_block = 1;
+    ds41_encs(b);
+    auto c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 2048;
+    c.max_spec = 5;
+    REQUIRE_OK(deepseek41::declare(&b, mk.meta(), &c));
+    const auto& m = *deepseek41::models[0];
+    auto cfg = m.c;
+    CHECK(!deepseek41::ced_replay_shape(cfg, 1));
+    cfg.ratio[3] = 2;
+    CHECK(!deepseek41::ced_replay_shape(cfg, 2));
+    cfg.ratio[3] = 1;
+    cfg.ple.push_back(2);
+    CHECK(!deepseek41::ced_replay_shape(cfg, 2));
+    env.set("RADIANCE_DS41_CED_MODE", "stock");
+    RadBuilder small;
+    small.kv_block = 1;
+    ds41_encs(small);
+    c.shape_probe = 1;
+    c.max_tok = 256;
+    REQUIRE_OK(deepseek41::declare(&small, mk.meta(), &c));
+    CHECK_EQ(ops_differing(b, small, 256), 0);
+
+    auto k = kit(b, {}, { 2048 }, 128);
+    k->table.resize(2176);
+    for (auto& group : k->kv) group.block_table = k->table.data();
+    auto& w = k->kv[m.win - 1];
+    w.block_size = 16;
+    w.block_table_pitch = 136;
+    w.seqused_h = k->used.data();
+    auto& q = k->b;
+    const auto plan = [&] { return deepseek41::ced_plan(m, q, &w); };
+    const auto full = [&] { return plan().path == deepseek41::CedPath::Full; };
+    REQUIRE(plan().path == deepseek41::CedPath::Replay);
+    CHECK_EQ(plan().rows.r0, 1776);
+    CHECK_EQ(plan().wskip, 119);   /* 128 retained rows before this chunk */
+    --w.block_table_pitch; CHECK(full()); ++w.block_table_pitch;
+    ++k->used[0]; CHECK(full()); --k->used[0];
+    w.seqused_h = nullptr; CHECK(full()); w.seqused_h = k->used.data();
+    w.slot_mapping = nullptr; CHECK(full()); w.slot_mapping = k->slot.data();
+    q.phase = RAD_PHASE_MIXED; CHECK(full()); q.phase = RAD_PHASE_PREFILL;
+    q.n_seq = 2; CHECK(full()); q.n_seq = 1;
+    q.n_spec = 1; CHECK(full()); q.n_spec = 0;
+    q.n_tok_decode = 1; CHECK(full()); q.n_tok_decode = 0;
+    q.n_out = 2; CHECK(full()); q.n_out = 1;
+    q.control_vector = 1; CHECK(full()); q.control_vector = 0;
+    q.n_mm_rows = 1; CHECK(full()); q.n_mm_rows = 0;
+    q.n_checkpoints = 2; CHECK(full()); q.n_checkpoints = 0;
+    q.ckpt_cu = q.cu_seqlens; CHECK(full()); q.ckpt_cu = nullptr;
+    q.n_tok = 1024; CHECK(full()); q.n_tok = 2048;
+    const auto check_step = [&](const char* path, int64_t n) {
+        const auto trace = stderr_of([&] {
+            const auto steps = run_passes(b, deepseek41::step, { k.get() });
+            CHECK(steps_ok(steps));
+            for (const auto& i : steps[0]->issues)
+                if (i.op == m.layers.back().attn) CHECK_EQ(i.n, n);
+        });
+        CHECK(trace.find(std::string("deepseek41: ced_trace mode=replay path=") + path) == 0);
+    };
+    k->out[0] = 1775;
+    check_step("full fallback=output_row", 2048);
+    k->out[0] = 1776;   /* first warm-up row in the band */
+    check_step("full fallback=output_row", 2048);
+    k->out[0] = 2047;
+    check_step("replay fallback=none", 272);
+    q.n_out = 0;
+    q.n_checkpoints = 1;
+    check_step("replay fallback=none", 272);
+    int32_t ck[] = {0, 1024, 2048};
+    q.ckpt_cut = 1024;
+    q.ckpt_cu = ck;
+    check_step("full fallback=ckpt_cut", 2048);
+    CHECK_EQ(m.dsp.last_tap_rn, 2048);
 }
 
 /* Under --draft-suffix on --draft-suffix-max 16, max_spec widens to 16 while DSpark's trained
