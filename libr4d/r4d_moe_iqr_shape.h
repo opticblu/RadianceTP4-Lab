@@ -24,6 +24,12 @@ constexpr bool low_pack_form(unsigned bits, unsigned L) {
     return bits == 1 && L == 15;
 }
 
+/* With the U2 opt-out, restore the v2.13 low-rate row and tile limits.
+ * The separate U1 override never changes the U2 decision. */
+constexpr bool use_low_pack_limits(unsigned bits, unsigned L, bool u2_pack10) {
+    return low_pack_form(bits, L) || (!u2_pack10 && bits == 2 && (L == 15 || L == 16));
+}
+
 /* The trunk's two projection shapes at top six: the fused gate/up as two parts over nine
  * continuous trellis runs, and the down projection as one. The expert count is a rank's own
  * window -- 64 on six ranks, 96 on four, 384 on one -- and none of the paths this gates cares:

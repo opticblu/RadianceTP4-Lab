@@ -175,10 +175,6 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     for (uint32_t q = 0; q < 16; ++q)
 #pragma unroll
         for (uint32_t m = 0; m < MT; ++m) acc[q][m] = 0.0f;
-    float fsum[MT];   /* the biased path's fold factors since its last flush (wave-uniform) */
-#pragma unroll
-    for (uint32_t m = 0; m < MT; ++m) fsum[m] = 0.0f;
-    uint32_t nflush = 0;
 
     /* Preload constant table + first weight tile before waiting on the preceding chained kernel. */
     typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
@@ -223,12 +219,12 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                 xsum[m] = __builtin_amdgcn_sudot4(true, (int)xv[m], false, 0x7E7E7E7E, 0, false);
         }
         if constexpr (UNS && MT <= 4 && F::SC == kRowF32) {
-            /* One token: each value's hash dotted with its activation byte in every byte lane
+            /* Decode GEMV: each value's hash dotted with its activation byte in every byte lane
              * sums the value's bytes and multiplies in one instruction, nothing packed. Under one
              * f32 scale a row the block's fold is one factor for all rows, so a row's dot starts
              * at 0x4B400000 less the lane's bias sum: read as an f32 it is exactly 12582912 plus
-             * the sum (|sum| < 2^22), one fma folds it, and 12582912 times the block's factors
-             * leaves each row once at the end. */
+             * the sum (|sum| < 2^22). Subtract kRbBiasF before scaling (matching
+             * r4d_gemm_i8a8.hip::kpar_fold_128) to avoid biased FP32 accumulation loss. */
             uint32_t h[16][4];
             D::hashes(cur, c, h);
 #pragma unroll
@@ -237,27 +233,16 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
                 for (uint32_t e = 0; e < 4; ++e) xs[e] = __builtin_amdgcn_perm(0u, xv[m], e * 0x01010101u);
                 const float s = fs * as[m];
-                fsum[m] += s;
-                const int b0 = kRbBias - __builtin_amdgcn_sudot4(true, (int)xv[m], false, 0x7E7E7E7E, 0, false);
+                const int b0 = kRbBias - xsum[m];
 #pragma unroll
                 for (uint32_t q = 0; q < 16; ++q) {
                     int d = b0;
 #pragma unroll
                     for (uint32_t e = 0; e < 4; ++e)
                         d = __builtin_amdgcn_sudot4(false, (int)h[q][e], true, (int)xs[e], d, false);
-                    acc[q][m] = fmaf(__int_as_float(d), s, acc[q][m]);
+                    const float r = __int_as_float(d) - kRbBiasF;
+                    acc[q][m] = fmaf(r, s, acc[q][m]);
                 }
-            }
-            /* the bias out every kRbFlush blocks, so a row's sum stays within a few bias terms
-             * of its value (the prefill tile's bound) */
-            if (++nflush == kRbFlush) {
-#pragma unroll
-                for (uint32_t m = 0; m < MT; ++m) {
-#pragma unroll
-                    for (uint32_t q = 0; q < 16; ++q) acc[q][m] = fmaf(-kRbBiasF, fsum[m], acc[q][m]);
-                    fsum[m] = 0.0f;
-                }
-                nflush = 0;
             }
         } else if constexpr (UNS && MT == 1) {
             uint32_t h[16][4];
@@ -290,14 +275,14 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         }
         cur = nxt;
     }
-    /* every lane's rows carry 12582912 times the factors once for each of its blocks; a token's
-     * sixteen rows are summed over the wave together (red16), lane l left with row red16_row(l) */
+    /* a token's sixteen rows are summed over the wave together (red16), lane l left with row
+     * red16_row(l) */
     float rv[MT];
 #pragma unroll
     for (uint32_t m = 0; m < MT; ++m) {
         float a16[16];
 #pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) a16[q] = fmaf(-kRbBiasF, fsum[m], acc[q][m]);
+        for (uint32_t q = 0; q < 16; ++q) a16[q] = acc[q][m];
         rv[m] = red16(a16, lane);
     }
     if (lane < 16u) {
