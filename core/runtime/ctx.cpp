@@ -11,6 +11,7 @@
 #include "../device/aql.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -36,22 +37,32 @@ int Ctx::init(const CtxDesc& d) {
     arch_step_ = d.arch_step;
     arch_pass_key_ = d.arch_pass_key;
     profiling_ = d.profile_ops;
-    /* A host gather's rows on the mapped tier are read ahead unless --row-prefetch off
-     * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
+    /* Read once per context. The original DS41 switch defaults on, as does its ahead_buf. */
+    auto flag = [](const char* name, bool& value) {
+        const char* v = std::getenv(name);
+        if (!v) return true;
+        if (std::strcmp(v, "0") && std::strcmp(v, "1")) {
+            RAD_ERR("%s must be 0 or 1", name);
+            return false;
+        }
+        value = v[0] == '1';
+        return true;
+    };
+    const char* legacy = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
+    gather_ahead_on_ = !legacy || std::strcmp(legacy, "0") != 0;
     row_prefetch_on_ = d.row_prefetch;
+    engram_stats_ = false;
+    ga_stats_ = {};
+    if (!flag("RADIANCE_ENGRAM_GATHER_AHEAD", gather_ahead_on_) ||
+        !flag("RADIANCE_ROW_PREFETCH", row_prefetch_on_) ||
+        !flag("RADIANCE_ENGRAM_STATS", engram_stats_))
+        return RAD_E_INVAL;
     rowpf_.reserve(4096, row_prefetch_on_);
-    /* Engram gather-ahead (issue.cpp): on by default unless RADIANCE_DS41_ENGRAM_GATHER_AHEAD=0;
-     * the arch declares the ahead ids and the gather's ahead_buf param only when its own flag is on. */
-    gather_ahead_on_ = [] {
-        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
-        return !v || !*v || std::strcmp(v, "0") != 0;
-    }();
-    /* Opt-in O_DIRECT + io_uring dual-plane Engram gather (libavx embed_lookup_planes): when on,
-     * skip page-cache madvise(MADV_WILLNEED) on embed_lookup_planes while keeping gather_ahead. */
-    engram_odirect_on_ = [] {
-        const char* v = std::getenv("RADIANCE_ENGRAM_ODIRECT");
-        return v && *v && std::strcmp(v, "0") != 0;
-    }();
+    /* The plugin validates the selector. Its fetches_rows bit applies to codes only in hybrid. */
+    const char* reader = std::getenv("RADIANCE_ENGRAM_READER");
+    const char* codes = std::getenv("RADIANCE_AVX_DIRECT_CODES");
+    engram_hybrid_ = reader ? std::strcmp(reader, "hybrid") == 0
+                            : codes && *codes && std::strcmp(codes, "0") != 0;
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from
      * the rank thread in bind_thread() because the backend's current device is thread-local. */
@@ -84,9 +95,19 @@ int Ctx::quiesce() {
 }
 
 void Ctx::shutdown() {
+    gather_ahead_shutdown();   /* join before dropping the worker's stream, instances or mappings */
+    ahead_ids_ = 0;
+    if (engram_stats_ && program_ &&
+        (ga_stats_.jobs || std::any_of(plans_.begin(), plans_.end(),
+                                      [](const OpPlan& p) { return p.planes_gather; })))
+        std::fprintf(stderr, "core: engram_stats rank=%d ga=%d row_prefetch=%d jobs=%lld "
+                     "matched=%lld mismatched=%lld errors=%lld wait_us=%.2f copy_us=%.2f "
+                     "bytes=%lld\n", rank_, gather_ahead_on_, row_prefetch_on_,
+                     (long long)ga_stats_.jobs, (long long)ga_stats_.matched,
+                     (long long)ga_stats_.mismatched, (long long)ga_stats_.errors,
+                     ga_stats_.wait_us, ga_stats_.copy_us, (long long)ga_stats_.bytes);
     if (quiesce() < 0)
         fatal("refusing to free a runtime context whose compute streams did not drain");
-    gather_ahead_shutdown();   /* join the gather-ahead helper before weights or arenas are freed */
     oracle_close();
     xp_close();
     ct_close();
@@ -363,6 +384,32 @@ int Ctx::bind_weights() {
     return RAD_OK;
 }
 
+/* Kernel init precedes weight load. Exercise the selected host reader once with a padding
+ * ID now that its operands are bound. This validates the files and EOF fragments before
+ * serving, without reading or caching a vocabulary row or extending the plugin ABI. */
+static int bind_engram(const IssuePlan& ip, const OpInfo& op, const std::vector<RadTensor>& weights,
+                       RadStream stream) {
+    if (!ip.row || !ip.row->fetches_rows || !ip.launch || !ip.args.instance) return RAD_OK;
+    RadArgs args = ip.args;
+    long long width = 0;
+    if (!rad_args_geti(&args, "n_embd", &width) || width <= 0 ||
+        (uint64_t)width > SIZE_MAX / sizeof(uint16_t)) return RAD_E_SHAPE;
+    int32_t pad = -1;
+    std::unique_ptr<uint16_t[]> out(new (std::nothrow) uint16_t[width]);
+    if (!out) return RAD_E_NOMEM;
+    RadTensor t[5]{};
+    t[0] = {&pad, RAD_I32, 1, {1}, {1}};
+    t[4] = {out.get(), RAD_BF16, 2, {1, width}, {width, 1}};
+    for (size_t j = 0; j < op.weights.size() && j < op.weight_opd.size(); ++j) {
+        const int i = op.weight_opd[j];
+        const auto w = op.weights[j];
+        if (i > 0 && i < 4 && w && w < weights.size()) t[i] = weights[w];
+    }
+    args.t = t;
+    args.n_t = 5;
+    return ip.launch(&args, stream);
+}
+
 int Ctx::bind_ops() {
     Program& P = *program_;
 
@@ -399,6 +446,7 @@ int Ctx::bind_ops() {
         /* Matched by name once here, not on the issue path; see OpPlan::billed. */
         p.billed     = (oi.op == "all_reduce" || oi.op == "all_reduce2");
         p.row_gather = row_gather_op(oi.op);
+        p.planes_gather = oi.op == "embed_lookup_planes";
         p.collective = p.billed;
         p.lora_site  = oi.lora_site;
         p.order      = oi.anchor > 0 && (size_t)oi.anchor < P.ops.size() ? P.ops[(size_t)oi.anchor].index
@@ -494,6 +542,12 @@ int Ctx::bind_ops() {
         if (dom == RAD_DOMAIN_HOST) {
             int s = check_domain((rad_op)i, RAD_DOMAIN_HOST);
             if (s < 0) return s;
+            if (p.planes_gather) {
+                for (int b = 0; b < p.n_bands; ++b) {
+                    const auto& ip = issue_table_[p.plan_off + b * RAD_N_DOMAINS + dom];
+                    RAD_TRY(bind_engram(ip, oi, w_tmpl_, stream_));
+                }
+            }
         }
     }
     return RAD_OK;

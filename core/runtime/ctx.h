@@ -102,6 +102,7 @@ struct OpPlan {
     /* A row gather (runtime/rowprefetch.h): on the host, its rows on the mapped tier are read
      * ahead before the kernel runs. Matched by name once here, like `billed`. */
     bool          row_gather = false;
+    bool          planes_gather = false;
 };
 
 /* ------------------------------------------------------------------ routing handoff */
@@ -484,12 +485,11 @@ public:
     /* The next chunk's ids walked off the step path, and the pages they advised; tests read them. */
     int64_t     ahead_calls() const { return ahead_calls_; }
     int64_t     ahead_pages() const { return ahead_pages_; }
-    /* Engram gather-ahead: jobs queued for a following prefill chunk, rows reused on an exact id
-     * match, mismatches that fell back to the normal gather, and bytes copied; tests read them. */
-    int64_t     gather_ahead_jobs() const { return ga_jobs_.load(std::memory_order_relaxed); }
-    int64_t     gather_ahead_hits() const { return ga_hits_.load(std::memory_order_relaxed); }
-    int64_t     gather_ahead_misses() const { return ga_misses_.load(std::memory_order_relaxed); }
-    int64_t     gather_ahead_bytes() const { return ga_bytes_.load(std::memory_order_relaxed); }
+    /* Rank-local gather-ahead counters for tests, read between steps with RADIANCE_ENGRAM_STATS=1. */
+    int64_t     gather_ahead_jobs() const { return ga_stats_.jobs; }
+    int64_t     gather_ahead_hits() const { return ga_stats_.matched; }
+    int64_t     gather_ahead_misses() const { return ga_stats_.mismatched; }
+    int64_t     gather_ahead_bytes() const { return ga_stats_.bytes; }
     /* This rank's all-reduce traffic. The inter-card link carries both the tensor-parallel
      * all-reduce and the expert mover's transfers; the mover counts its own (MoverStats), so the
      * two can be told apart.
@@ -990,7 +990,7 @@ private:
      * this issue reads there, then the madvise over the rows `t[0]` names -- in front of the
      * kernel, or beside it on rowpf_worker_ when longer than kRowAheadInline and its sampled rows
      * are resident; row_prefetch_done() after the kernel returns stops and joins that. Off with
-     * --row-prefetch off (CtxDesc::row_prefetch). */
+     * --row-prefetch off (CtxDesc::row_prefetch), overridable by RADIANCE_ROW_PREFETCH. */
     bool      row_prefetch_on_ = true;
     RowPrefetchScratch rowpf_;
     int64_t   rowpf_calls_ = 0, rowpf_pages_ = 0, rowpf_beside_calls_ = 0;
@@ -1007,10 +1007,10 @@ private:
     std::mutex ahead_mu_;
     void      ahead_run(const RowPrefetch& rp, const RadTensor* t);
     void      row_prefetch_plan(const RadArgs& a, const RadOperand* opd, int n_opd,
-                                const RadTensor* t, RowPrefetch* out) const;
+                                const RadTensor* t, RowPrefetch* out, int first_weight) const;
     void      row_prefetch_run(const RowPrefetch& rp, const RadTensor* t, int64_t n);
     void      row_prefetch_done();
-    /* Engram gather-ahead (RADIANCE_DS41_ENGRAM_GATHER_AHEAD=1, with an op's ahead_buf param):
+    /* Engram gather-ahead (RADIANCE_ENGRAM_GATHER_AHEAD=1, with an op's ahead_buf param):
      * one helper thread per Ctx runs whole-gather jobs for the next prefill chunk, one per host
      * row-gather op, into a per-op slot buffer. At the next issue the slot's ids are compared with
      * the live ids; an exact prefix match lets the issue copy the rows and skip the kernel, any
@@ -1021,7 +1021,6 @@ private:
         RadLaunchFn   launch = nullptr;
         RadArgs       args{};
         RadTensor     t[MAX_OPERANDS]{};
-        int64_t       m = 0;
         RadStream     stream = nullptr;
     };
     struct GatherAheadSlot {
@@ -1032,11 +1031,10 @@ private:
         uint32_t      out_dtype = 0;
         int           n_fixed = 0;
         RadTensor     fixed[MAX_OPERANDS]{};
-        RadArgs       sched_args{};
         std::vector<unsigned char> rows;
-        std::vector<int64_t> ids;
-        int64_t       ahead_m = 0;
-        bool          have = false;
+        std::vector<int32_t> ids32;
+        std::vector<int64_t> ids64;
+        int64_t       ahead_m = 0;   /* foreground only: nonzero until the job is consumed */
         bool          busy = false;
         int           rc = RAD_OK;
         uint64_t      gen = 0;
@@ -1051,13 +1049,18 @@ private:
         bool                         started = false;
     };
     bool      gather_ahead_on_ = false;
-    bool      engram_odirect_on_ = false;
+    bool      engram_hybrid_ = false;
+    bool      engram_stats_ = false;
     std::unique_ptr<GatherAheadState> gather_ahead_;
-    std::atomic<int64_t> ga_jobs_{0}, ga_hits_{0}, ga_misses_{0}, ga_bytes_{0};
+    struct GatherAheadStats {
+        int64_t jobs = 0, matched = 0, mismatched = 0, bytes = 0;
+        int64_t errors = 0;   /* worker only, read after join */
+        double  wait_us = 0, copy_us = 0;
+    } ga_stats_;
     void      gather_ahead_worker();
     int       gather_ahead_find(rad_op h) const;
     int       gather_ahead_slot(rad_op h);
-    bool      gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n);
+    int       gather_ahead_try(int si, const RadTensor* t, int n_t, int64_t n, bool* matched);
     void      gather_ahead_schedule(rad_op h, const RadArgs& a, RadLaunchFn launch, RadStream ls,
                                     const RadOperand* opd, int n_opd, const RadTensor* t,
                                     int64_t n);

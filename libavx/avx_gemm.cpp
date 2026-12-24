@@ -31,9 +31,12 @@
  */
 #include "avx_gemm.h"
 #include "avx_rows.h"
+#include "avx_isa.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <stdexcept>
 #include <vector>
 
 using namespace avx;
@@ -1421,13 +1424,7 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
  * libref's order on the same f32 operands, so every value -- and the output's one rounding of it
  * -- is libref's.
  *
- * The form a GPU deployment runs on the host, every step, is a table too large for any device pool
- * read in place from the container's mapping: DeepSeek-V4.1's Engram, IQ4_NL imported as u4 codes,
- * a 16-entry table and a scale per 32 values. At AVX-512 that form decodes 16 codes at a time: the
- * call's table, widened to f32 once, sits in one register; eight code bytes, each repeated, widen
- * to sixteen dwords whose odd lanes shift down a nibble, and vpermps looks the codes up. Every
- * other form, and every level below, takes the element loop. The row's pages are libref's either
- * way: the core reads them ahead (core/runtime/rowprefetch.cpp). */
+ * The same decoder handles mapped and direct rows. */
 /* Direct-to-bf16 batch row decoder for embed_lookup_planes (shared by both the O_DIRECT row
  * cache path and the contiguous mmap/RAM path). Vectorises both u4+table (iq4_nl) and fp8_e4m3
  * (DeepSeek-V4.1 native Engram) at AVX-512 and AVX2 with zero f32 scratch bounce, matching
@@ -1593,6 +1590,9 @@ static void decode_planes_rows_bf16(const uint8_t* const* csrc, const uint8_t* c
 }
 
 static int embed_planes_impl(const RadArgs* a) {
+    PlanesConfig config;
+    const int status = planes_config(a->instance, config);
+    if (status != RAD_OK) return status;
     if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
         !rad_arg_in(a, 4))
         return RAD_E_INVAL;
@@ -1624,6 +1624,13 @@ static int embed_planes_impl(const RadArgs* a) {
         for (int64_t m = 0; m < M; ++m)
             if (ldi(tok, offlin(tok, m)) >= V) return RAD_E_INVAL;
 
+    /* Reuse the existing ISA tables. Force the actual scalar implementation, even when the
+     * process selected AVX-512. Native Engram uses the AVX2 loop on both AVX2 and AVX-512. */
+    const int level = config.level >= 0 ? config.level :
+                      fp8 && AVX_LEVEL >= 2 ? AVX_LEVEL_AVX2 : AVX_LEVEL;
+    if (level != AVX_LEVEL)
+        return avx_table_for(level)->embed_lookup_planes(a, nullptr);
+
     /* The table's values as f32, read the way libref reads them (element `code`); E4M3 codes
      * look up all 256 of their own values, decoded once a call. */
     PlanesDecodeCtx pctx{};
@@ -1649,60 +1656,35 @@ static int embed_planes_impl(const RadArgs* a) {
 #endif
     pctx.omp_threads = ep_team;
 
-    /* Served bf16 path with contiguous planes (DeepSeek-V4.1 Engram, both iq4_nl and native E4M3):
-     * uses direct-to-bf16 SIMD decode, and when RADIANCE_ENGRAM_ODIRECT=1 fetches misses through
-     * the shared O_DIRECT + io_uring dual-plane row cache. */
     const int64_t sc_rb = rad_dtype_bytes(sc->dtype, E / G);
     int64_t x_ld = -1;
     if (x->dtype == RAD_BF16) {
         if (rad_tensor_is_contiguous(x))                                 x_ld = E;
         else if (x->rank == 2 && x->shape[1] == E && x->stride[1] == 1)  x_ld = x->stride[0];
     }
-    if (x_ld >= E && sc_rb > 0 && rad_tensor_is_contiguous(cd) && rad_tensor_is_contiguous(sc) &&
-        engram_odirect_on()) {
-        static thread_local std::vector<int64_t> adj_ids;
-        adj_ids.resize((size_t)M);
-        for (int64_t m = 0; m < M; ++m) adj_ids[(size_t)m] = ldi(tok, offlin(tok, m)) - voff;
-        PlanesGather pg{};
-        pg.ids             = adj_ids.data();
-        pg.M               = M;
-        pg.codes           = (const uint8_t*)cd->data;
-        pg.code_row_bytes  = rb;
-        pg.scale           = (const uint8_t*)sc->data;
-        pg.scale_row_bytes = sc_rb;
-        pg.n_vocab         = V;
-        pg.n_embd          = E;
-        pg.out             = (uint16_t*)x->data;
-        pg.x_ld            = x_ld;
-        pg.rank            = a->rank;
-        pg.world_size      = a->world_size;
-        pg.instance        = a->instance;
-        return row_gather_planes(pg, decode_planes_rows_bf16, &pctx);
+    const bool dense = x_ld >= E && sc_rb > 0 && rad_tensor_is_contiguous(cd) &&
+                       rad_tensor_is_contiguous(sc) && numel(x) % E == 0;
+    if (config.strict() && (!a->instance || !dense || !fp8 || sc->dtype != RAD_E8M0 ||
+                            (tok->dtype != RAD_I32 && tok->dtype != RAD_I64))) {
+        std::fprintf(stderr, "libavx: direct Engram requires an instance, i32/i64 IDs, "
+                     "contiguous E4M3/E8M0 planes and bf16 output\n");
+        return RAD_E_UNSUPPORTED;
     }
-
-    if (x_ld >= E && sc_rb > 0 && rad_tensor_is_contiguous(cd) && rad_tensor_is_contiguous(sc)) {
-        static thread_local std::vector<const uint8_t*> mc, ms;
-        static thread_local std::vector<uint16_t*>      md;
-        mc.clear();
-        ms.clear();
-        md.clear();
-        const uint8_t* cbase = (const uint8_t*)cd->data;
-        const uint8_t* sbase = (const uint8_t*)sc->data;
-        uint16_t*      obase = (uint16_t*)x->data;
+    if (dense) {
+        if (V > INT64_MAX / rb || V > INT64_MAX / sc_rb || M > INT64_MAX / x_ld)
+            return RAD_E_SHAPE;
+        static thread_local std::vector<int64_t> ids;
+        ids.resize((size_t)M);
         for (int64_t m = 0; m < M; ++m) {
-            const int64_t id = ldi(tok, offlin(tok, m)) - voff;
-            uint16_t* dst = obase + m * x_ld;
-            if (id < 0 || id >= V) {
-                std::memset(dst, 0, (size_t)E * sizeof(uint16_t));
-                continue;
-            }
-            mc.push_back(cbase + id * rb);
-            ms.push_back(sbase + id * sc_rb);
-            md.push_back(dst);
+            const int64_t id = ldi(tok, offlin(tok, m));
+            ids[m] = id < voff ? -1 : id - voff;
         }
-        if (!mc.empty())
-            decode_planes_rows_bf16(mc.data(), ms.data(), md.data(), (int64_t)mc.size(), &pctx);
-        return RAD_OK;
+        pctx.level = AVX_LEVEL >= 2 && (fp8 || (cdt == RAD_U4 && tab)) &&
+                     E % 16 == 0 && G % 16 == 0 ? AVX_LEVEL : AVX_LEVEL_SCALAR;
+        const PlanesGather pg{ids.data(), M, (const uint8_t*)cd->data, rb,
+                              (const uint8_t*)sc->data, sc_rb, V, E, (uint16_t*)x->data,
+                              x_ld, a->rank, a->world_size, a->instance};
+        return row_gather_planes(pg, config, decode_planes_rows_bf16, &pctx);
     }
 
 #if AVX_LEVEL >= 2
@@ -1807,7 +1789,15 @@ static int embed_planes_impl(const RadArgs* a) {
     return RAD_OK;
 }
 
-AVX_KERNEL(embed_lookup_planes) { return embed_planes_impl(a); }
+AVX_KERNEL(embed_lookup_planes) {
+    try {
+        return embed_planes_impl(a);
+    } catch (const std::bad_alloc&) {
+        return RAD_E_NOMEM;
+    } catch (const std::length_error&) {
+        return RAD_E_SHAPE;
+    }
+}
 
 /* ================================================================== the E4M3 table into bf16
  *

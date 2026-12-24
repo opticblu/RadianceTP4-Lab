@@ -73,6 +73,7 @@ struct PlanesDecodeCtx {
     uint32_t scale_dtype;
     bool     has_table;
     int      omp_threads;
+    int      level;         /* decoder actually used, after ISA and geometry checks */
     float    mult;
     float    lut[256];
 };
@@ -80,11 +81,22 @@ struct PlanesDecodeCtx {
 typedef void (*PlanesDecode)(const uint8_t* const* csrc, const uint8_t* const* ssrc,
                              uint16_t* const* dst, int64_t count, const PlanesDecodeCtx* ctx);
 
-/* One call's two-plane gather (embed_lookup_planes: e.g. DeepSeek-V4.1's Engram, iq4_nl u4+f16 or
- * native E4M3+e8m0). `ids` holds M already-offset table row indices (id - voff; outside
- * [0, n_vocab) writes a zero row). When RADIANCE_ENGRAM_ODIRECT is enabled and both planes are
- * backed by the same file, misses are fetched in a single batched O_DIRECT + io_uring round-trip
- * into shared per-plane CLOCK row caches. */
+/* Frozen at instance init. Kernel tools can also launch mapped gathers without an instance. */
+enum class Reader { Mapped, Hybrid, Lab, TwoFile };
+struct PlanesConfig {
+    Reader reader = Reader::Mapped;
+    int    level = -1;  /* auto */
+    bool   stats = false;
+    uint64_t code_bytes = 128ull << 20;
+    uint64_t scale_bytes = 512ull << 20;
+
+    bool strict() const { return reader == Reader::Hybrid || reader == Reader::TwoFile; }
+};
+
+int planes_config(void* instance, PlanesConfig& config);
+bool planes_fetch_rows();
+
+/* IDs have already been widened and offset. Out-of-shard rows produce zeros. */
 struct PlanesGather {
     const int64_t* ids;
     int64_t        M;
@@ -101,11 +113,8 @@ struct PlanesGather {
     void*          instance = nullptr;
 };
 
-/* True when RADIANCE_ENGRAM_ODIRECT is set to a non-zero value. */
-bool engram_odirect_on();
-
-/* Two-plane gather through the shared O_DIRECT row cache when backed by a file, else memory. */
-int row_gather_planes(const PlanesGather& g, PlanesDecode decode, const PlanesDecodeCtx* ctx);
+int row_gather_planes(const PlanesGather& g, const PlanesConfig& config,
+                      PlanesDecode decode, const PlanesDecodeCtx* ctx);
 
 }  /* namespace avx */
 
