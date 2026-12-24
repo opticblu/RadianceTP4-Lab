@@ -53,6 +53,9 @@ bool parallel_rerun(const Lib& lib, int threads, const std::vector<uint8_t*>& ou
 /* The hand-built cases (avx_check_hand.cpp). Returns false on any failure, having printed it. */
 bool hand_cases(const Check& ck);
 
+/* Native Engram, separate mapped files and all reader/decode selectors (avx_check_rows.cpp). */
+bool engram_case(const Check& ck, const std::string& dir);
+
 /* embed_lookup_q over a file-backed table in `dir`, with two ranks and the reader racing, for
  * `calls` calls whose ids are drawn from `seed` (avx_check_rows.cpp). Each table is written once
  * per process and kept mapped, so later calls reuse it. */

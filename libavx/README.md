@@ -42,6 +42,65 @@ each other level. The reads, the cache and the reader thread are compiled once, 
 the other levels differ only in the decode. Each table is written once per run under a name of its
 own.
 
+### Native Engram
+
+Set `RADIANCE_ENGRAM_READER` before loading the plugins. The loader records whether the kernel
+fetches rows, and each `embed_lookup_planes` instance snapshots its options at initialization.
+All four readers use `decode_planes_rows_bf16` for dense native E4M3/E8M0 rows.
+
+| Reader | Codes | Scales | Core page hints |
+|---|---|---|---|
+| `mapped` (default) | mapped | mapped | both planes |
+| `hybrid` | direct, cached by row | mapped in place | scales only |
+| `lab-as-shipped` | direct only with a shared file | same as codes | neither |
+| `two-file-direct` | direct, adjacent rows share a sector | direct, cached by sector | neither |
+
+Without a named reader, a nonzero `RADIANCE_AVX_DIRECT_CODES` selects hybrid and a nonzero
+`RADIANCE_ENGRAM_ODIRECT` selects Lab. Enabling both, contradicting an explicit selector or
+specifying an unknown reader fails initialization. Lab deliberately uses mapped bytes on separate
+inodes and can use synchronous reads on a shared file if ring setup fails.
+
+Hybrid and two-file direct require Linux, i32 or i64 IDs, contiguous E4M3 codes and E8M0
+scales, and bf16 output. Kernel init probes ring setup and completion. During context startup a
+padding-only launch binds the file mappings, before serving any rows. Standalone callers bind
+on the first launch. The reader checks the device, inode, extent, direct descriptor and alignment.
+The synchronous alignment probe only verifies the file at binding. Serving misses use exclusively
+leased rings, with one descriptor per request. An unaligned EOF is read once per direct file,
+checked against the mapped fragment and kept separately. A short ordinary read or negative
+completion fails the batch and releases its claims. Treat the files as immutable until unload.
+
+| Control | Effect |
+|---|---|
+| `RADIANCE_ENGRAM_CODE_CACHE_MIB` | Strict modes. Defaults to 128 MiB. Uses `RADIANCE_AVX_DIRECT_CACHE_MIB` if the new setting is absent. |
+| `RADIANCE_ENGRAM_SCALE_CACHE_MIB` | Two-file direct only. Defaults to 512 MiB, or 1,048,576 slots at 512 B with about 9 MiB of metadata. |
+| `RADIANCE_ENGRAM_DECODE` | `auto` uses the AVX2 loop on supported native geometry and CPUs. `scalar` forces the baseline loop. `avx2` requires CPU support. |
+| `RADIANCE_ENGRAM_GATHER_AHEAD` | `0` or `1`. Defaults to `RADIANCE_DS41_ENGRAM_GATHER_AHEAD` (on). Requires declared ahead IDs. Disabling both legacy DS41 ahead switches removes those IDs. |
+| `RADIANCE_ROW_PREFETCH` | `0` or `1` overrides the existing `--row-prefetch` setting for eligible mapped planes. |
+| `RADIANCE_ENGRAM_STATS` | `0` (default) or `1`. Enables per-binding diagnostics, per-rank plane totals and gather-ahead counters. |
+
+Cache sizes must be positive whole MiB giving a power of two entries, at least eight.
+Ranks share each cache by file identity, row width, slot size and capacity. A short set lock
+protects hit copies from eviction. All owners publish or release both planes before waiting.
+
+With stats enabled, `engram_bind` reports the verified direct alignment, flags, capacity and EOF
+bytes. Cumulative `engram_stats` lines appear on large gathers, every 1,024 launches and at
+unload. Compare the latest per-rank `distinct_sectors` against submitted bytes divided by the
+plane alignment. Adjacent misses may share an SQE. `eof_completions` counts the binding read
+separately from full completions. The checker's `avx_ngram_reads()` counts only successful
+serving submissions for this op with stats enabled. Separate-file Lab should show a mapped
+fallback and zero SQEs. Core reports helper matches, mismatches, errors, wait and copy time.
+
+Run the focused Linux check from the source root with the build directory on the XFS volume.
+It writes temporary fixtures beside the checker, including a scales file ending in two 8-byte
+rows. The focused Linux run requires usable direct I/O and io_uring. On macOS it runs the
+mapped and Lab checks and verifies that strict modes refuse initialization.
+
+    cmake -S . -B build-engram -DRAD_WITH_HIP=OFF -DRAD_BUILD_TESTS=ON
+    cmake --build build-engram --target libavx libref rad-avx-check -j4
+    build-engram/radiance_home/kernels/rad-avx-check --op embed_lookup_planes -v \
+        --ref build-engram/radiance_home/kernels/libref.so \
+        --avx build-engram/radiance_home/kernels/libavx.so
+
 ## Dispatch
 
 Every kernel source is compiled four times into four object libraries (scalar, AVX, AVX2+FMA,

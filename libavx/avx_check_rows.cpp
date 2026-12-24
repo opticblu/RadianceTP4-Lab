@@ -21,7 +21,9 @@
  * rest of the process and is unlinked once the gather has opened it: the ISA levels share the file
  * reads and differ only in the decode. */
 #include "avx_check.h"
+#include "avx_isa.h"
 
+#include <algorithm>
 #include <barrier>
 #include <cerrno>
 #include <cstdlib>
@@ -31,22 +33,36 @@
 
 #include <cstddef>
 
-#include <dirent.h>
 #include <fcntl.h>
-#include <linux/filter.h>
-#include <linux/io_uring.h>
-#include <linux/seccomp.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <dirent.h>
+#include <linux/filter.h>
+#include <linux/io_uring.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+
+static bool deny_ring_setup() {
+    sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    sock_fprog prog{ (unsigned short)(sizeof f / sizeof f[0]), f };
+    return ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+           ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0;
+}
+
 /* The errno of creating a ring as the gather does (avx_ngram.cpp: ReadRing::init), or 0. */
-static int ring_probe() {
+static int ring_probe(bool single_issuer = true) {
     io_uring_params p{};
-    p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+    if (single_issuer) p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
     const long ring = syscall(__NR_io_uring_setup, 4096, &p);
     if (ring < 0) return errno;
     ::close((int)ring);
@@ -91,16 +107,7 @@ bool ngram_init_case(const Lib& lib) {
     if (pid == 0) {
         ::dup2(out[1], 2);
         ::close(out[0]);
-        sock_filter f[] = {
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        };
-        sock_fprog prog{ (unsigned short)(sizeof f / sizeof f[0]), f };
-        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
-            ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
-            ::_exit(3);
+        if (!deny_ring_setup()) ::_exit(3);
         void* inst = nullptr;
         const int a = r->init(bf16, 2, 0, 1, &inst);
         if (r->fini && inst) r->fini(inst);
@@ -620,4 +627,418 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
     if (!pass && verbose)
         std::printf("    expected fds_after <= fds_before and zero wrong/failed rows\n");
     return pass;
+}
+#endif /* __linux__ */
+
+namespace {
+/* Each row contains every E4M3 byte, including signed zero, subnormals, max finite and both
+ * NaNs. Row zero also crosses the E8M0 extremes. The last two scales occupy exactly 16 bytes. */
+constexpr int64_t V = (1 << 18) + 2, E = 256, G = 32, off = 7;
+static_assert(V * (E / G) % 512 == 16 && V * E % 512 == 0);
+
+struct PlaneFile {
+    std::string path;
+    int fd = -1;
+    uint8_t* data = nullptr;
+    size_t bytes = 0;
+
+    bool create(const std::string& dir, int64_t width) {
+        path = dir + "/rad-avx-check-engram.XXXXXX";
+        fd = ::mkstemp(path.data());
+        if (fd < 0) return false;
+        bytes = (size_t)(V * width);
+        std::vector<uint8_t> raw(bytes);
+        for (int64_t r = 0; r < V; ++r)
+            for (int64_t i = 0; i < width; ++i)
+                raw[(size_t)(r * width + i)] = width == E
+                    ? (uint8_t)(i + 137 * r + (r >> 8)) : (uint8_t)(120 + (r + i) % 15);
+        if (width != E) { raw[0] = 0; raw[1] = 1; raw[2] = 254; raw[4] = 255; }
+        if (::write(fd, raw.data(), bytes) != (ssize_t)bytes || ::fsync(fd)) return false;
+        void* p = ::mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p == MAP_FAILED) return false;
+        data = static_cast<uint8_t*>(p);
+        return true;
+    }
+#if defined(__linux__)
+    /* After every worker has joined, substitute a write-only fd for this fixture's own direct
+     * reader. The kernel returns -EBADF in the CQE. The next fini closes the replacement. */
+    bool deny_reads() const {
+        struct stat own{}, st{};
+        if (::fstat(fd, &own)) return false;
+        DIR* d = ::opendir("/proc/self/fd");
+        if (!d) return false;
+        int reader = -1;
+        while (const auto* e = ::readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            const int f = std::atoi(e->d_name);
+            const int flags = ::fcntl(f, F_GETFL);
+            if (flags >= 0 && (flags & O_DIRECT) && ::fstat(f, &st) == 0 &&
+                own.st_dev == st.st_dev && own.st_ino == st.st_ino) { reader = f; break; }
+        }
+        ::closedir(d);
+        if (reader < 0) return false;
+        const int w = ::open(path.c_str(), O_WRONLY | O_DIRECT | O_CLOEXEC);
+        if (w < 0) return false;
+        const bool ok = ::dup2(w, reader) == reader;
+        ::close(w);
+        return ok;
+    }
+#endif
+    ~PlaneFile() {
+        if (data) ::munmap(data, bytes);
+        if (fd >= 0) { ::close(fd); ::unlink(path.c_str()); }
+    }
+};
+
+/* Only the forked checker changes settings. Every mode uses a fresh instance of the same DSO. */
+void setting(const char* name, const char* value) {
+    if (value ? ::setenv(name, value, 1) : ::unsetenv(name)) { std::perror(name); ::_exit(1); }
+}
+void select_reader(const char* mode, const char* legacy = nullptr, const char* lab = nullptr) {
+    setting("RADIANCE_ENGRAM_READER", mode);
+    setting("RADIANCE_AVX_DIRECT_CODES", legacy);
+    setting("RADIANCE_ENGRAM_ODIRECT", lab);
+}
+
+struct Engram {
+    const RadKernelInfo *row, *ref;
+    uint64_t (*reads)();
+    RadParam ps[7] = {RAD_INT("M", 5000), RAD_INT("n_embd", E), RAD_INT("n_vocab", V),
+                      RAD_INT("group", G), RAD_INT("vocab_offset", off), RAD_STR("dtype", "bf16"),
+                      RAD_F64("mult", 0.375)};
+    PlaneFile c{}, s{};
+
+    bool init_is(int expected) const {
+        void* inst = nullptr;
+        const int st = row->init(ps, 7, 0, 1, &inst);
+        const bool ok = st == expected && (st == RAD_OK || !inst);
+        if (!ok) std::printf("  Engram init: expected %d, got %d, instance %p\n", expected, st, inst);
+        if (inst) row->fini(inst);
+        return ok;
+    }
+
+    int launch(const RadKernelInfo* k, void* inst, int rk, const std::vector<int64_t>& ids,
+               bool wide, uint8_t* codes, uint8_t* scales, std::vector<uint16_t>& out) const {
+        auto tensor = [](void* p, uint32_t dt, int64_t rows, int64_t cols) {
+            RadTensor t{};
+            t.data = p; t.dtype = dt; t.rank = 2;
+            t.shape[0] = rows; t.shape[1] = cols; t.stride[0] = cols; t.stride[1] = 1;
+            return t;
+        };
+        const int64_t m = (int64_t)ids.size();
+        std::vector<int32_t> narrow;
+        if (!wide) narrow.assign(ids.begin(), ids.end());
+        out.assign((size_t)(m * E), 0xdead);
+        RadTensor ts[] = {wide ? tensor(const_cast<int64_t*>(ids.data()), RAD_I64, m, 1)
+                               : tensor(narrow.data(), RAD_I32, m, 1),
+                          tensor(codes, RAD_F8E4M3, ps[2].ival, E),
+                          tensor(scales, RAD_E8M0, ps[2].ival, E / G),
+                          {}, tensor(out.data(), RAD_BF16, m, E)};
+        RadArgs a{};
+        a.t = ts; a.n_t = 5; a.p = ps; a.n_p = 7; a.rank = rk; a.world_size = 4;
+        a.instance = inst;
+        return k->launch(&a, nullptr);
+    }
+
+    /* Fresh bindings on every run. At 512 B there are two cold codes sectors and one cold
+     * scales sector (the tail was verified at bind). All ranks and duplicates must share them. */
+    bool gather(const char* mode, const char* decode, int cold, bool stress) const {
+        const int ranks = cold ? 4 : 1;
+        void* inst[4]{};
+        bool ok = true;
+        for (int rk = 0; rk < ranks; ++rk)
+            ok &= row->init(ps, 7, rk, 4, &inst[rk]) == RAD_OK && inst[rk];
+        std::vector<int64_t> ids{off + V - 1, off, off + 1, off + V - 2, off, off + V - 1,
+                                 -1, off - 1, off + V};
+        for (int pass = 0; ok && pass < (stress ? 4 : 2); ++pass) {
+            const bool wide = pass % 2 != 0;
+            ids.back() = wide ? (1ll << 32) + off : off + V;  /* truncation would read row 0 */
+            if (pass == 2) {
+                /* Exceed both 1 MiB caches, then reread while the other ranks are evicting. */
+                for (int64_t i = (int64_t)ids.size(); i < 5000; ++i)
+                    ids.push_back(off + i * 137 % (V - 2));
+            }
+            std::vector<uint16_t> want;
+            ok = launch(ref, nullptr, 0, ids, wide, c.data, s.data, want) == RAD_OK;
+            std::barrier<> go(ranks);
+            std::vector<std::thread> workers;
+            int rc[4]{};
+            const auto before = reads();
+            for (int rk = 0; rk < ranks; ++rk) workers.emplace_back([&, rk] {
+                std::vector<uint16_t> got;
+                go.arrive_and_wait();
+                rc[rk] = launch(row, inst[rk], rk, ids, wide, c.data, s.data, got);
+                if (rc[rk] == RAD_OK && got != want) {
+                    const auto i = std::mismatch(got.begin(), got.end(), want.begin()).first - got.begin();
+                    std::printf("  rank %d element %td: bf16 %04x expected %04x\n", rk, i, got[i], want[i]);
+                    rc[rk] = RAD_E_STATE;
+                }
+            });
+            for (auto& w : workers) w.join();
+            for (int status : rc) ok &= status == RAD_OK;
+            const uint64_t n = reads() - before;
+            const int expected = pass >= 2 ? -1 : pass == 1 ? 0 : cold;
+            ok &= expected < 0 ? n > 0 : n == (uint64_t)expected;
+            std::printf("  Engram %s/%s %s x%d %zu rows, %llu reads %s\n", mode, decode,
+                        wide ? "i64" : "i32", ranks, ids.size(), (unsigned long long)n, ok ? "ok" : "FAIL");
+        }
+        for (void* p : inst) if (p) row->fini(p);
+        return ok;
+    }
+
+    /* Bind successfully before truncation. A formerly full sector now returns just 16 bytes:
+     * all four callers must fail, even a waiter retrying an abandoned claim. */
+    bool reject_reads(bool two) {
+        select_reader(two ? "two-file-direct" : "hybrid");
+        std::vector<uint8_t> anon(c.bytes);
+        std::vector<uint16_t> out;
+        auto refuses = [&](uint8_t* codes, uint8_t* scales) {
+            void* inst = nullptr;
+            if (row->init(ps, 7, 0, 4, &inst) != RAD_OK || !inst) return false;
+            const int st = launch(row, inst, 0, {off}, false, codes, scales, out);
+            row->fini(inst);
+            return st != RAD_OK;
+        };
+        ps[2].ival = V - 2;  /* shifted subviews still fit the file; only alignment is wrong */
+        if (!refuses(anon.data(), s.data) || !refuses(c.data + 1, s.data)) return false;
+        if (two && (!refuses(c.data, anon.data()) || !refuses(c.data, s.data + 1))) return false;
+        ps[2].ival = V;
+        if (two) {
+            /* A private copy-on-write page changes only the mapped tail. The first request
+             * asks for row zero, so refusal proves the tail was compared during binding. */
+            void* p = ::mmap(nullptr, s.bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE, s.fd, 0);
+            if (p == MAP_FAILED) return false;
+            auto* mismatched = static_cast<uint8_t*>(p);
+            mismatched[s.bytes - 1] ^= 1;
+            const bool rejected = refuses(c.data, mismatched);
+            ::munmap(p, s.bytes);
+            if (!rejected) return false;
+        }
+        void* inst = nullptr;
+        if (row->init(ps, 7, 0, 4, &inst) != RAD_OK || !inst) return false;
+        constexpr int64_t target = V - 2 - 8192;  /* aligned through 64 KiB on both planes */
+        const auto& file = two ? s : c;
+        const size_t cut = target * (two ? E / G : E);
+        const std::vector<uint8_t> suffix(file.data + cut, file.data + file.bytes);
+        bool ok = launch(row, inst, 0, {off}, false, c.data, s.data, out) == RAD_OK &&
+                  ::ftruncate(file.fd, (off_t)cut + 16) == 0;
+        if (ok) {
+            std::barrier<> go(4);
+            std::thread workers[4];
+            int rc[4]{};
+            for (int i = 0; i < 4; ++i) workers[i] = std::thread([&, i] {
+                std::vector<uint16_t> dst;
+                go.arrive_and_wait();
+                rc[i] = launch(row, inst, 0, {off + target}, true, c.data, s.data, dst);
+            });
+            for (auto& w : workers) w.join();
+            for (int status : rc) ok &= status == RAD_E_IO;
+            /* Restore the actual bytes, including any codes tail at larger DIO alignments.
+             * The same key must be claimable again and decode exactly. */
+            std::vector<uint16_t> want;
+            ok &= ::pwrite(file.fd, suffix.data(), suffix.size(), (off_t)cut) == (ssize_t)suffix.size() &&
+                  !::fsync(file.fd) &&
+                  launch(ref, nullptr, 0, {off + target}, true, c.data, s.data, want) == RAD_OK &&
+                  launch(row, inst, 0, {off + target}, true, c.data, s.data, out) == RAD_OK &&
+                  out == want;
+#if defined(__linux__)
+            ok &= file.deny_reads() &&
+                  launch(row, inst, 0, {off + target / 2}, false, c.data, s.data, out) == RAD_E_IO;
+#endif
+        }
+        row->fini(inst);
+        std::printf("  Engram %s short read x4 and negative CQE %s\n",
+                    two ? "scales" : "codes", ok ? "refused" : "FAIL");
+        return ok;
+    }
+};
+
+bool exercise_engram(const Lib& lib, const Lib& ref, const std::string& dir, bool deny,
+                     bool require_direct) {
+    Engram t{lib.row("embed_lookup_planes"), ref.row("embed_lookup_planes"),
+             (uint64_t (*)())dlsym(lib.h, "avx_ngram_reads")};
+    auto fetches = (int (*)(int))dlsym(lib.h, "rad_kernel_fetches_rows");
+    if (!t.row || !t.ref || !t.row->init || !t.row->fini || !t.row->launch || !t.ref->launch ||
+        !t.reads || !fetches || !lib.isa_force || !lib.isa_detect) return false;
+    int k = 0;
+    while (k < lib.kernel_count() && lib.kernel_at(k) != t.row) ++k;
+    if (k == lib.kernel_count()) return false;
+    const char* code = "RADIANCE_ENGRAM_CODE_CACHE_MIB";
+    const char* legacy = "RADIANCE_AVX_DIRECT_CACHE_MIB";
+    const char* scale = "RADIANCE_ENGRAM_SCALE_CACHE_MIB";
+    const char* decode = "RADIANCE_ENGRAM_DECODE";
+    const char* stats = "RADIANCE_ENGRAM_STATS";
+    setting(stats, "1");
+    setting(decode, nullptr);
+    setting(code, nullptr);
+    setting(legacy, nullptr);
+    setting(scale, nullptr);
+    if (deny) {
+        select_reader("hybrid");
+        if (!t.init_is(RAD_E_UNSUPPORTED)) return false;
+        select_reader("two-file-direct");
+        return t.init_is(RAD_E_UNSUPPORTED);
+    }
+
+    const char* invalid[][3] = {{"unknown"}, {nullptr, "1", "1"}, {"mapped", "1"},
+                                {"hybrid", "0"}, {"two-file-direct", nullptr, "1"}};
+    for (const auto& flags : invalid) {
+        select_reader(flags[0], flags[1], flags[2]);
+        if (!t.init_is(RAD_E_INVAL)) return false;
+    }
+    select_reader(nullptr);
+    setting(decode, "unknown");
+    if (!t.init_is(RAD_E_INVAL)) return false;
+    setting(decode, nullptr);
+    setting(stats, "yes");
+    if (!t.init_is(RAD_E_INVAL)) return false;
+    setting(stats, "1");
+    select_reader("two-file-direct");
+    for (const char* key : {code, legacy, scale}) {
+        for (const char* bad : {"", "0", "3", "-1", "8MiB", "18446744073709551615"}) {
+            setting(key, bad);
+            if (!t.init_is(RAD_E_INVAL)) return false;
+        }
+        setting(key, nullptr);
+    }
+
+    if (!t.c.create(dir, E) || !t.s.create(dir, E / G)) { std::perror("Engram fixture"); return false; }
+    unsigned align = 0;
+    bool reported = false;
+#if defined(__linux__)
+    struct statx sx{};
+    const int fd = ::open(t.c.path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (fd >= 0) {
+        if (::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &sx) == 0 && !ring_probe(false)) {
+            reported = sx.stx_mask & STATX_DIOALIGN;
+            align = reported ? std::max(sx.stx_dio_offset_align, sx.stx_dio_mem_align)
+                             : sx.stx_blksize;
+        }
+        ::close(fd);
+    }
+#endif
+    setting(scale, "1");
+    setting(legacy, "1");
+    select_reader(nullptr);
+    if (fetches(k) || !t.gather("default", "auto", 0, false)) return false;
+    select_reader(nullptr, nullptr, "1");
+    if (!fetches(k) || !t.gather("legacy-lab", "auto", 0, false)) return false;
+    if (align) {
+        select_reader(nullptr, "1");
+        if (!fetches(k) || !t.gather("legacy-hybrid", "auto", -1, false)) return false;
+        select_reader("hybrid", "1");
+        if (!t.init_is(RAD_OK)) return false;
+    }
+    setting(code, "1");
+    setting(legacy, "invalid");   /* explicitly configured capacity takes precedence */
+    const bool avx2 = lib.isa_detect() >= AVX_LEVEL_AVX2;
+    if (avx2 && lib.isa_force(AVX_LEVEL_AVX2) != AVX_LEVEL_AVX2) return false;
+    if (!avx2) {
+        select_reader("mapped");
+        setting(decode, "avx2");
+        if (!t.init_is(RAD_E_UNSUPPORTED)) return false;
+    }
+    for (const char* branch : {"scalar", "avx2"}) {
+        if (!avx2 && std::strcmp(branch, "avx2") == 0) continue;
+        setting(decode, branch);
+        select_reader("mapped");
+        if (fetches(k) || !t.gather("mapped", branch, 0, false)) return false;
+        select_reader("lab-as-shipped");
+        if (!fetches(k) || !t.gather("lab-as-shipped", branch, 0, false)) return false;
+        if (!align) continue;
+        select_reader("hybrid");
+        if (!fetches(k) || !t.gather("hybrid", branch, -1, true)) return false;
+        select_reader("two-file-direct");
+        const int cold = t.c.bytes % align ? 2 : 3;
+        if (!fetches(k) || !t.gather("two-file-direct", branch, cold, true)) return false;
+    }
+    if (!align) {
+        std::printf("  Engram strict readers: %s (io_uring or direct I/O unavailable in %s)\n",
+                    require_direct ? "FAIL" : "SKIPPED", dir.c_str());
+        return !require_direct;
+    }
+    /* With stats disabled even avx_ngram_reads stays unchanged on a cold strict gather. */
+    setting(stats, "0");
+    setting(decode, nullptr);
+    select_reader("two-file-direct");
+    std::fflush(stderr);
+    const auto before = ::lseek(STDERR_FILENO, 0, SEEK_CUR);
+    if (!t.gather("stats-off", "auto", 0, false)) return false;
+    std::fflush(stderr);
+    /* Without STATX_DIOALIGN the alignment probe can independently emit a diagnostic. */
+    if (reported && ::lseek(STDERR_FILENO, 0, SEEK_CUR) != before) return false;
+    setting(stats, "1");
+    return t.reject_reads(false) && t.reject_reads(true);
+}
+
+bool check_engram_stats(std::FILE* log, bool strict, bool avx2) {
+    bool lab = false, eof = false, scalar = false, vector = false, shorts[2]{};
+    char line[2048];
+    std::rewind(log);
+    while (std::fgets(line, sizeof line, log)) {
+        auto has = [&](const char* s) { return std::strstr(line, s) != nullptr; };
+        if (!has("libavx: engram_stats ")) continue;
+        if (!has(" sync_fallback=0 ")) return false;
+        if (has(" mode=lab-as-shipped ")) {
+            if (!has(" mapped_fallback=2 ") || !has(" sqes=0 ")) return false;
+            lab = true;
+        } else if (!has(" mapped_fallback=0 ")) return false;
+        scalar |= has(" decode=scalar ");
+        vector |= has(" decode=avx2 ");
+        if (has(" mode=two-file-direct ") || has(" mode=hybrid ")) {
+            strict = true;
+            const int plane = has(" plane=scales ");
+            if (plane && has(" eof_completions=1 ")) eof = true;
+            if (has(" short_reads=") && !has(" short_reads=0 ")) shorts[plane] = true;
+        }
+    }
+    return lab && scalar && (!avx2 || vector) && (!strict || (eof && shorts[0] && shorts[1]));
+}
+
+} // namespace
+
+/* Run before any reader or OpenMP threads. Isolate seccomp and the environment from the other
+ * geometries, but run all mode switches in one process. Bound a wait on a leaked claim. */
+bool engram_case(const Check& ck, const std::string& dir) {
+#if defined(__linux__)
+    const bool require_direct = !ck.only_op.empty();
+#else
+    const bool require_direct = false;
+#endif
+    for (bool deny : {true, false}) {
+        std::fflush(nullptr);
+        std::FILE* log = std::tmpfile();   /* a pipe could fill while waiting for the ranks */
+        if (!log) { std::perror("Engram log"); return false; }
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            ::alarm(120);
+            if (::dup2(::fileno(log), STDERR_FILENO) < 0) ::_exit(1);
+#if defined(__linux__)
+            if (deny && !deny_ring_setup() && !ring_probe(false)) {
+                std::printf("  Engram ring refusal: %s (no seccomp filter available)\n",
+                            require_direct ? "FAIL" : "SKIPPED");
+                std::fflush(nullptr);
+                ::_exit(require_direct ? 1 : 0);
+            }
+#endif
+            const bool ok = exercise_engram(*ck.lib, *ck.ref, dir, deny, require_direct);
+            std::fflush(nullptr);
+            ::_exit(ok ? 0 : 1);
+        }
+        int ws = 0;
+        bool ok = pid > 0 && ::waitpid(pid, &ws, 0) == pid && WIFEXITED(ws) && !WEXITSTATUS(ws);
+        if (ok && !deny)
+            ok = check_engram_stats(log, require_direct, ck.lib->isa_detect() >= AVX_LEVEL_AVX2);
+        if (!ok || ck.verbose) {
+            std::rewind(log);
+            char line[2048];
+            while (std::fgets(line, sizeof line, log)) std::fputs(line, stderr);
+        }
+        std::fclose(log);
+        if (!ok) {
+            std::printf("  Engram %s FAIL (wait status %d)\n", deny ? "ring refusal" : "readers/stats", ws);
+            return false;
+        }
+    }
+    return true;
 }

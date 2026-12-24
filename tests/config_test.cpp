@@ -631,7 +631,7 @@ TEST(draft_depth0_hybrid_and_dspark_walk_take_their_ranges) {
     Config d;
     REQUIRE_EQ(parse({}, &d), RAD_OK);
     CHECK(!d.draft_depth0);
-    CHECK(!d.draft_hybrid);
+    CHECK(d.draft_hybrid);
     CHECK(!d.dspark_walk);
     CHECK_EQ(d.draft_probe, 16);
     CHECK_EQ(d.draft_probe_backoff, 0);

@@ -648,7 +648,7 @@ int main(int argc, char** argv) {
                 "level.\n\n"
                 "  --ref PATH     the oracle plugin      (default libref.so)\n"
                 "  --avx PATH     the plugin under test  (default libavx.so); any host library\n"
-                "  --op NAME      only this op\n"
+                "  --op NAME      only this op (embed_lookup_planes requires direct I/O on Linux)\n"
                 "  --level N      only this ISA level (0 scalar 1 avx 2 avx2 3 avx512)\n"
                 "  --threads N    rerun every case with each parallel region on N threads and\n"
                 "                 require the same bytes (default 4, 0 to skip; libavx only)\n"
@@ -735,7 +735,7 @@ int main(int argc, char** argv) {
 
     /* ---- 3/4/5. the numbers, per ISA level */
     const std::vector<Case> cases = build_cases();
-    int lo = 0, hi = 0, top = 0;
+    int lo = 0, hi = 0;
     if (!lib.isa_force) {
         std::printf("\nNote: %s exports no avx_isa_force, so only the level it selects for itself "
                     "is checked.\n", avx_path.c_str());
@@ -743,7 +743,6 @@ int main(int argc, char** argv) {
         std::printf("cpu    : highest executable level is %s\n", lib.isa_name(lib.isa_detect()));
         lo = only_level >= 0 ? only_level : 0;
         hi = only_level >= 0 ? only_level : AVX_N_LEVELS - 1;
-        top = std::min(hi, lib.isa_detect());
     }
     if (ck.threads > 0 && !lib.par_force) {
         std::printf("Note: %s exports no avx_par_force, so its parallel regions are not forced.\n",
@@ -760,12 +759,16 @@ int main(int argc, char** argv) {
     }
 
     int rc = ck.own && missing ? 1 : 0;
-    const bool gather = ck.own && (ck.only_op.empty() || ck.only_op == "embed_lookup_q");
     /* Run before any gather: the case forks, best done before the gather's threads exist. */
+    if (ck.own && (ck.only_op.empty() || ck.only_op == "embed_lookup_planes"))
+        if (!engram_case(ck, self_dir(argv[0]))) rc = 1;
+#if defined(__linux__)
+    const bool gather = ck.own && (ck.only_op.empty() || ck.only_op == "embed_lookup_q");
     if (gather) {
         std::printf("\n");
         if (!ngram_init_case(lib)) rc = 1;
     }
+#endif
     std::vector<std::string> declined_ops;
     for (int lvl = lo; lvl <= hi; ++lvl) {
         if (lib.isa_force) {
@@ -805,7 +808,9 @@ int main(int argc, char** argv) {
         if (st.failed || st.declined || st.skipped || (ck.own && st.missing)) rc = 1;
         if (!hand_cases(ck)) rc = 1;
         if (!zero_row_cases(ck, cases)) rc = 1;
+#if defined(__linux__)
         if (gather) {
+            const int top = lib.isa_detect ? std::min(hi, lib.isa_detect()) : 0;
             /* The E4M3 table of quantised containers and the plain bf16 one of an unconverted
              * checkpoint: one path, two row sizes. The reads, the cache and the reader thread are
              * compiled once, at the baseline, so the two ranks race through 1000 calls only at the
@@ -828,6 +833,7 @@ int main(int argc, char** argv) {
                     rc = 1;
             }
         }
+#endif
     }
     if (!declined_ops.empty()) {
         std::printf("\nDeclined (RAD_E_UNSUPPORTED from a row that claims the op), %d op(s):\n ",

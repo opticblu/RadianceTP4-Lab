@@ -2,7 +2,41 @@
 
 > **Personal lab fork** of [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) — **not** an official Radiance repository.
 >
-> Everything here is tuned and verified on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.13.0** (`fdf733d9`, **ABI 53**).
+> The parent lab tested its configs on a **4x AMD Radeon AI PRO R9700 (128 GiB VRAM, `gfx1201`, ROCm 7.2, 210 W / -70 mV, 256 GiB host RAM)** setup. The goal of this repo is to test TP4 optimizations, publish reproducible configs for anyone running a similar 4x R9700 box, rebase onto each new upstream Radiance release, and upstream clean fixes back into main Radiance. Currently based on **Radiance v2.13.0** (`fdf733d9`, **ABI 53**).
+
+## Changes in this fork
+
+This fork builds on [Pearcenator/RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab).
+The benchmark tables and production configs below describe the parent lab. The changes here
+have host tests and a separate GPU compile check. They still need on-device timing and
+numerical validation on this revision.
+
+DeepSeek V4.1 reads `RADIANCE_DS41_CED_MODE` at model load. The default `stock` runs the
+full prefill. Use `lab` for the parent lab's skip and compact paths or `replay` for the
+tail replay adapted from [bakon's #1682](https://codeberg.org/StillDeadcode/radiance/pulls/1682).
+Replay uses the same quantized output head and TP index split as ordinary prefill. It falls
+back to full prefill when the batch needs earlier rows, for example for an interior checkpoint.
+Unset `RADIANCE_DS41_CED_SKIP`, `RADIANCE_DS41_CED_COMPACT` and `RADIANCE_DS41_CED_REPLAY`.
+Even `0` on a legacy switch prevents startup.
+
+Engram defaults to mapped files. To try direct reads for codes while keeping scales mapped,
+set these variables on the server process before loading the model.
+
+```dotenv
+RADIANCE_ENGRAM_READER=hybrid
+RADIANCE_ENGRAM_CODE_CACHE_MIB=8192
+RADIANCE_ENGRAM_GATHER_AHEAD=1
+RADIANCE_ENGRAM_DECODE=avx2
+```
+
+The example uses an 8 GiB code cache. The default is 128 MiB. Hybrid requires Linux,
+direct I/O and a working io_uring setup. It fails startup if those requirements are missing.
+See the [reader modes and checks](libavx/README.md#native-engram) for file layout,
+cache sizing, diagnostics and a CPU test.
+
+Hybrid drafting defaults to on for eligible heads. Explicit `--draft-hybrid off` in a preset
+still wins. Use `--prefill-staging off` or `RADIANCE_PREFILL_STAGER=0` to disable the prefill
+stager. Set `RADIANCE_DS41_U2_PACK10=0` to restore the older U2 tile limits independently of U1.
 
 ## Active Production Models & Verified Configs
 

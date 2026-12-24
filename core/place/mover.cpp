@@ -210,11 +210,16 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
             if (mu.shared_tower && cfg_.shared_towers && cfg_.rank > 0 && !mu.weights.empty()) {
                 const std::string& key = prog.weights[mu.weights[0]].name;
                 auto it = cfg_.shared_towers->find(key);
-                if (it != cfg_.shared_towers->end()) {
-                    us.shared_host = it->second.first;
-                    us.shared_dev  = it->second.second;
-                    continue;
+                if (it == cfg_.shared_towers->end()) {
+                    /* engine_load skips loading a shared tower on ranks > 0, so a private slot
+                     * here would be served unloaded. Refuse instead. */
+                    RAD_ERR("mover: rank %d: shared encoder-tower unit '%s' has no copy from "
+                            "rank 0", cfg_.rank, key.c_str());
+                    return RAD_E_STATE;
                 }
+                us.shared_host = it->second.first;
+                us.shared_dev  = it->second.second;
+                continue;
             }
             us.pool_slot = n_pool[(size_t)mu.slab_class]++;
             pool_layer_[(size_t)mu.slab_class].push_back(mu.layer);

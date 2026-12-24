@@ -306,6 +306,12 @@ TEST(iqr_moe_low_rate_packed_map_scope) {
     CHECK(!low_pack_form(2, 16));
     CHECK(!low_pack_form(1, 16));
     CHECK(!low_pack_form(3, 16));
+    for (bool enabled : { false, true }) {
+        CHECK(r4d_iqr::use_low_pack_limits(1, 15, enabled));
+        CHECK_EQ(r4d_iqr::use_low_pack_limits(2, 15, enabled), !enabled);
+        CHECK_EQ(r4d_iqr::use_low_pack_limits(2, 16, enabled), !enabled);
+        CHECK(!r4d_iqr::use_low_pack_limits(3, 16, enabled));
+    }
     CHECK(low_pack_shape(4608, 5120, 2, 24, 6, 6 * 4096));
     CHECK(low_pack_shape(5120, 2304, 1, 36, 6, 6 * 8192));
     /* A rank's window of 64 (six ranks), 96 (four) or the whole 384 (one) is the same shape

@@ -1370,13 +1370,13 @@ inline void host_writes_out(Stream* s) {
     _mm_sfence();
     if (s->hdp) {
         *s->hdp = 1;
-        /* The flush request is a posted PCIe write, so the CPU moves on before the GPU has
-         * flushed its host data path (HDP). The doorbell the caller rings next can then start
-         * the kernel on stale arguments, usually what this ring slot held before the ring
-         * wrapped. PCIe does not let the read pass the write, and the GPU answers it only after
-         * the flush, so the arguments are in VRAM before the doorbell. This costs one uncached
-         * round trip per dispatch; do not remove it. */
-        (void)*s->hdp;
+        /* Follow the posted HDP flush write with _mm_mfence() and a non-posted VRAM readback of
+         * an unused word on a separate 256-byte L2 cache line from *s->chain_ctr (offset +256
+         * inside the 1024-byte tail slot): PCIe ordering forbids the read from passing prior
+         * posted writes, avoiding dependence on HDP register read semantics on RDNA4. */
+        _mm_mfence();
+        const uint32_t ack = *reinterpret_cast<const volatile uint32_t*>(s->chain_ctr + 32);
+        asm volatile("" :: "r"(ack) : "memory");
     }
 }
 
@@ -1422,6 +1422,9 @@ struct TapeRec {
     /* A chained kernel (RadKernelChainFn): played from the queue's own argument slot with a chain
      * record, and without the barrier bit behind another chained kernel. */
     uint8_t  chain = 0;
+    /* Kernel accepts a chain record in the argument slot tail (k->chained), even if chaining was
+     * suppressed for this dispatch (so replay clears any stale chain record in recycled slots). */
+    uint8_t  chain_capable = 0;
     /* A collective's launch (a_peer_launch). */
     uint8_t  peer = 0;
     /* A chained kernel whose library acquires for it in the kernel (chain_bare): played without
@@ -1450,12 +1453,14 @@ inline bool capturing() { return t_tape && t_tape_pause == 0; }
 
 /* A dispatch just written at `p` on `s`, with its argument block `ka`. */
 void tape_note_dispatch(Stream* s, const hsa_kernel_dispatch_packet_t* p, uint16_t setup,
-                        const unsigned char* ka, uint32_t n, uint8_t fence, bool chain, bool bare) {
+                        const unsigned char* ka, uint32_t n, uint8_t fence, bool chain,
+                        bool chain_capable, bool bare) {
     Tape* t = t_tape;
     TapeRec r;
     r.kind = kTapeDispatch;
     r.fence = fence;
     r.chain = chain ? 1 : 0;
+    r.chain_capable = chain_capable ? 1 : 0;
     r.bare = chain && bare ? 1 : 0;
     r.peer = t_peer ? 1 : 0;
     r.s = s;
@@ -1704,7 +1709,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
                        n <= RAD_CHAIN_KARG_OFF && !(fence & kFenceReleaseSystem);
     if (k->chained) chain_record(s, slot, chain, s->chain_issued);
     const bool bare = chain && chain_bare(s);
-    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, chain, bare);
+    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, chain, k->chained, bare);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
      * a play attaches whichever ride is pending then (PlayRun::put). A ride signal may release an
      * SDMA copy (rad_xp_list) that bypasses L2, so flush L2 at system scope on ride release. */
@@ -1727,13 +1732,14 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
                         !(s->peer_inflight && strict_chain) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
+    const uint64_t nblk = chain ? blocks_of(p) : 0u;
     publish(s, idx,
             header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
                    bare && !keep && !asked ? HSA_FENCE_SCOPE_NONE : acq, rel, keep),
             setup);
     s->chain_frontier = s->chain_issued;
     s->frontier_open = !keep;
-    if (chain) s->chain_issued += blocks_of(p);
+    s->chain_issued += nblk;
     s->prev_chained = chain;
     s->unbarred = keep ? 0u : s->unbarred + 1u;
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
@@ -1768,17 +1774,24 @@ struct PlayStamp {
 };
 
 struct PlayRun {
+    struct PendingHdr {
+        uint32_t* dst = nullptr;
+        uint32_t  word = 0;
+    };
     const Tape* tape = nullptr;   /* the tape played, for a chained record's argument bytes */
     Stream*  s = nullptr;
     uint64_t next = 0;        /* the write index after the last packet written */
     int      unrung = 0;
     bool     foreign = true;  /* the next packet's queue has packets this thread did not play */
+    PendingHdr pending[kPlayRing]{};
 
     void ring() {
         if (!unrung) return;
         /* The chained records' argument slots (put) are VRAM the packets read as soon as they
-         * are announced. */
+         * are announced. Flush before publishing pending packet headers (A02). */
         host_writes_out(s);
+        for (int i = 0; i < unrung; ++i)
+            __atomic_store_n(pending[i].dst, pending[i].word, __ATOMIC_RELEASE);
         hsa_queue_store_write_index_screlease(s->q, next);
         hsa_signal_store_relaxed(s->q->doorbell_signal, (hsa_signal_value_t)(next - 1));
         unrung = 0;
@@ -1842,7 +1855,7 @@ struct PlayRun {
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
                            r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
-        const bool qkarg = tape && (tape->queue_kargs || (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF));
+        const bool qkarg = tape && (tape->queue_kargs || (r.chain_capable && r.karg_len <= RAD_CHAIN_KARG_OFF));
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
@@ -1857,9 +1870,9 @@ struct PlayRun {
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
-            } else if (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF) {
+            } else if (r.chain_capable && r.karg_len <= RAD_CHAIN_KARG_OFF) {
                 /* Clear any stale chain record in this recycled queue slot so a non-chained play
-                 * of a chain-capable kernel does not spin on or touch s->chain_ctr. */
+                 * of a chain-capable kernel does not spin on or touch s->chain_ctr (A03). */
                 chain_record(s, slot, false, 0);
             }
         }
@@ -1892,14 +1905,15 @@ struct PlayRun {
         const uint16_t h = header(HSA_PACKET_TYPE_KERNEL_DISPATCH,
                                   chain && r.bare && !ordered && !asked ? HSA_FENCE_SCOPE_NONE : acq,
                                   rel, ordered);
-        __atomic_store_n(reinterpret_cast<uint32_t*>(p), (uint32_t)h | ((uint32_t)r.pkt.setup << 16),
-                         __ATOMIC_RELEASE);
+        const uint64_t nblk = chain ? blocks_of(p) : 0u;
+        pending[unrung] = PendingHdr{ reinterpret_cast<uint32_t*>(p),
+                                      (uint32_t)h | ((uint32_t)r.pkt.setup << 16) };
         foreign = false;
         if (dependent) {
             s->chain_frontier = s->chain_issued;
             s->frontier_open = !ordered;
         }
-        if (chain) s->chain_issued += blocks_of(p);
+        s->chain_issued += nblk;
         s->prev_chained = chain;
         s->unbarred = ordered ? 0u : s->unbarred + 1u;
         s->plain_inflight = ordered ? !chain : s->plain_inflight || !chain;
@@ -2263,7 +2277,8 @@ int a_stream_create(RadStream* out, int high_priority) {
                     r->high = want_high;
                 }
                 *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
-                _mm_sfence();
+                *reinterpret_cast<volatile uint32_t*>(r->chain_ctr + 32) = 0;
+                host_writes_out(r);
                 {
                     std::lock_guard<std::mutex> lk(g_queue_slot_mu);
                     const uint32_t slot = r->id % kMaxQueues;
@@ -2380,6 +2395,7 @@ int a_stream_create(RadStream* out, int high_priority) {
     s->hdp = d.host_kargs ? nullptr : d.hdp_flush;
     s->chain_ctr = reinterpret_cast<uint64_t*>(s->karg + (size_t)(s->mask + 1) * kKargSlot);
     *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
+    *reinterpret_cast<volatile uint32_t*>(s->chain_ctr + 32) = 0;
     {
         const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
         /* On low-CU parts (e.g. 2-CU iGPUs) a successor chained kernel spinning in its prologue
@@ -2388,7 +2404,7 @@ int a_stream_create(RadStream* out, int high_priority) {
          * unless forced. */
         s->chain_ok = !aql::chain_env_off() && ((!d.host_kargs && d.n_cu >= 16) || (hc && hc[0] == '1'));
     }
-    _mm_sfence();
+    host_writes_out(s.get());
     s->bounce = static_cast<char*>(bb);
     note_alloc(ka, (int64_t)karg_bytes, -1);
     note_alloc(bb, kBounceBytes, -1);
@@ -2898,7 +2914,7 @@ RadTape a_tape_end(int keep) {
     }
     bool all_fit = true;
     for (const TapeRec& r : t->rec)
-        if (r.kind == kTapeDispatch && r.karg_len > (r.chain ? RAD_CHAIN_KARG_OFF : kKargSlot)) {
+        if (r.kind == kTapeDispatch && r.karg_len > (r.chain_capable ? RAD_CHAIN_KARG_OFF : kKargSlot)) {
             all_fit = false;
             break;
         }
@@ -2939,7 +2955,9 @@ RadTape a_tape_end(int keep) {
          * so the first play of this tape invalidates L2 before any plain kernel reads t->karg. */
         if (!d.host_kargs && d.hdp_flush) {
             *d.hdp_flush = 1;
-            (void)*d.hdp_flush;   /* completed, not only posted (host_writes_out) */
+            _mm_mfence();
+            const uint32_t ack = *reinterpret_cast<const volatile uint32_t*>(ka);
+            asm volatile("" :: "r"(ack) : "memory");
         }
         d.host_epoch.fetch_add(1, std::memory_order_acq_rel);
         t->karg = static_cast<char*>(ka);
@@ -5814,6 +5832,7 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
                  const char* who) {
     const int pieces = (int)((len + kPinPiece - 1) / kPinPiece);
     int done = 0;
+    bool failed = false;
     for (; done < pieces; ++done) {
         const int64_t off = (int64_t)done * kPinPiece;
         const int64_t n = std::min(kPinPiece, len - off);
@@ -5825,10 +5844,12 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
             device_set_error("%s(%s): locking piece %d of %d (%s at +%s): %s", who,
                              humanb(bytes).c_str(), done + 1, pieces, humanb(n).c_str(),
                              humanb(off).c_str(), hsa_why(st));
+            failed = true;
             break;
         }
         if (on_card != p + off) {
-            ++done;
+            ++done;   /* locked, so it is unlocked below */
+            failed = true;
             device_set_error("%s(%s): piece %d of %d is mapped on the cards at %p, not "
                              "at its host address %p, so the pieces are not one range there, "
                              "although the kernel driver reports the SVM API that maps a lock in "
@@ -5837,7 +5858,7 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
             break;
         }
     }
-    if (done < pieces) {
+    if (failed) {
         for (int i = 0; i < done; ++i) (void)hsa_amd_memory_unlock(p + (int64_t)i * kPinPiece);
         return false;
     }
